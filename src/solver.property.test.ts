@@ -461,6 +461,41 @@ describe("unrestricted variables", () => {
     });
 });
 
+describe("integer programs with an unbounded LP relaxation", () => {
+    // The timeouts make a regression fail instead of hang.
+    it("report unbounded instead of branching forever", () => {
+        // 2x - 2y <= 0.5 holds for every x = y, so x has no upper bound. The
+        // root LP is unbounded, but branch and cut kept branching on it until
+        // memory ran out.
+        for (const opType of ["max", "min"] as const) {
+            const result = solver.Solve({
+                optimize: "obj",
+                opType,
+                constraints: { c: { max: 0.5 } },
+                variables: { x: { obj: opType === "max" ? 1 : -1, c: 2 }, y: { c: -2 } },
+                ints: { x: 1, y: 1 },
+                options: { timeout: 1000 },
+            }) as SolveResult;
+            expect(result.feasible, opType).toBe(true);
+            expect(result.bounded, opType).toBe(false);
+            expect(result.result, opType).toBe(opType === "max" ? Infinity : -Infinity);
+        }
+    });
+
+    it("still report infeasible when there is no integer point", () => {
+        // x is unbounded, but 2y = 1 has no integer solution
+        const result = solver.Solve({
+            optimize: "obj",
+            opType: "max",
+            constraints: { a: { equal: 1 }, b: { min: 0 } },
+            variables: { x: { obj: 1, b: 1 }, y: { a: 2 } },
+            ints: { y: 1 },
+            options: { timeout: 1000 },
+        }) as SolveResult;
+        expect(result.feasible).toBe(false);
+    });
+});
+
 describe("presolve fixed variables", () => {
     it("keeps a fixed variable's cost in the objective", () => {
         // x = 1 and -4x <= -4: presolve fixes x = 1, whose cost must still count

@@ -151,6 +151,7 @@ export function createBranchAndCutService(): BranchAndCutService {
         }
 
         let bestEvaluation = Infinity;
+        let rootUnbounded = false;
         let incumbentValues: Float64Array | null = null;
         // On the column-bounds path the incumbent's tableau is kept as a
         // snapshot: re-solving its node from the root by its branching bounds
@@ -687,6 +688,9 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (tableau.feasible === false) {
                 continue;
             }
+            if (iterations === 1 && tableau.bounded === false) {
+                rootUnbounded = true;
+            }
             if (iterations === 1 && strongBranching && hasObjective) {
                 addRootCuts();
                 // addRootCuts re-solves, so re-read feasibility (TS narrowed it).
@@ -733,7 +737,15 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (tableau.isIntegral() === true) {
                 tableau.__isIntegral = true;
 
-                if (iterations === 1) {
+                if (rootUnbounded) {
+                    // With an unbounded LP relaxation, any integer point
+                    // makes the problem unbounded too (the root's ray can be
+                    // scaled to an integer step), so stop here. Searching on
+                    // never ends: the unbounded nodes always look better.
+                    tableau.bounded = false;
+                    tableau.evaluation = -Infinity;
+                }
+                if (iterations === 1 || rootUnbounded) {
                     tableau.branchAndCutIterations = iterations;
                     return;
                 }
