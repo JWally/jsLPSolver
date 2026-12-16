@@ -585,10 +585,6 @@ class Model {
             const constraintNames = Object.keys(variableConstraints);
             for (let c = 0; c < constraintNames.length; c += 1) {
                 const constraintName = constraintNames[c];
-                if (constraintName === objectiveName) {
-                    continue;
-                }
-
                 const coefficient = variableConstraints[constraintName];
 
                 const constraintMin = constraintsMin[constraintName];
@@ -644,14 +640,13 @@ class Model {
         }
         this.binariesAsColumnBounds = true;
 
-        // Count terms per constraint (the objective key is not a constraint).
-        const objectiveName = jsonModel.optimize as string;
+        // Count terms per constraint
         const terms = new Map<string, { variableId: string; coefficient: number; count: number }>();
         const variables = jsonModel.variables as Record<string, Record<string, number>>;
         for (const variableId of Object.keys(variables)) {
             const coefficients = variables[variableId];
             for (const key of Object.keys(coefficients)) {
-                if (key === objectiveName || constraints[key] === undefined) continue;
+                if (constraints[key] === undefined) continue;
                 const entry = terms.get(key);
                 if (entry === undefined) {
                     terms.set(key, { variableId, coefficient: coefficients[key], count: 1 });

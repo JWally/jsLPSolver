@@ -41,7 +41,6 @@ export function findImpliedIntegers(model: JsonModel): Set<string> {
     >;
     const integers = integerIds(model);
     const unrestricted = model.unrestricted ?? {};
-    const objective = model.optimize as string;
     if (!Object.keys(variables).some((id) => !integers.has(id) && !unrestricted[id])) {
         return implied; // no continuous candidates
     }
@@ -50,7 +49,7 @@ export function findImpliedIntegers(model: JsonModel): Set<string> {
     const rows = new Map<string, Array<[string, number]>>();
     for (const [variableId, coefficients] of Object.entries(variables)) {
         for (const [key, coefficient] of Object.entries(coefficients)) {
-            if (key === objective || !(key in constraints) || coefficient === 0) continue;
+            if (!(key in constraints) || coefficient === 0) continue;
             let row = rows.get(key);
             if (row === undefined) rows.set(key, (row = []));
             row.push([variableId, coefficient]);
@@ -62,7 +61,7 @@ export function findImpliedIntegers(model: JsonModel): Set<string> {
         let appears = false;
         let ok = true;
         for (const [key, own] of Object.entries(coefficients)) {
-            if (key === objective || !(key in constraints) || own === 0) continue;
+            if (!(key in constraints) || own === 0) continue;
             appears = true;
             const bound = constraints[key];
             for (const value of [bound.min, bound.max, bound.equal]) {
@@ -127,7 +126,7 @@ export function findIntegralContinuous(model: JsonModel): Set<string> {
     const rows = new Map<string, Array<[string, number]>>();
     for (const [variableId, coefficients] of Object.entries(variables)) {
         for (const [key, coefficient] of Object.entries(coefficients)) {
-            if (key === objective || !(key in constraints) || coefficient === 0) continue;
+            if (!(key in constraints) || coefficient === 0) continue;
             let row = rows.get(key);
             if (row === undefined) rows.set(key, (row = []));
             row.push([variableId, coefficient]);
