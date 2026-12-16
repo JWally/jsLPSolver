@@ -479,3 +479,47 @@ describe("presolve fixed variables", () => {
         }
     });
 });
+
+describe("constraint on the optimized attribute", () => {
+    it("applies a lower bound on the objective", () => {
+        // min x with x >= 5: the row used to get no terms (0 >= 5, infeasible)
+        const result = solver.Solve({
+            optimize: "x",
+            opType: "min",
+            constraints: { x: { min: 5 } },
+            variables: { a: { x: 1 } },
+        }) as SolveResult;
+        expect(result.feasible).toBe(true);
+        expect(result.result).toBeCloseTo(5);
+    });
+
+    it("applies an upper bound on the objective", () => {
+        // profit <= 10000 used to be ignored (0 <= 10000) and 19200 came back
+        const result = solver.Solve({
+            optimize: "profit",
+            opType: "max",
+            constraints: { wood: { max: 300 }, labor: { max: 110 }, profit: { max: 10000 } },
+            variables: {
+                table: { wood: 30, labor: 5, profit: 1200 },
+                dresser: { wood: 20, labor: 10, profit: 1600 },
+            },
+            ints: { table: 1, dresser: 1 },
+        }) as SolveResult;
+        expect(result.feasible).toBe(true);
+        expect(result.result).toBeCloseTo(10000);
+    });
+
+    it("counts as a row when looking for implied integers", () => {
+        // x <= y, y <= 5, obj = x <= 2.5 with y integer: x = 2.5 is optimal;
+        // skipping the obj row makes x look implied integer and stop at 2
+        const result = solver.Solve({
+            optimize: "obj",
+            opType: "max",
+            constraints: { c: { max: 0 }, cap: { max: 5 }, obj: { max: 2.5 } },
+            variables: { x: { obj: 1, c: 1 }, y: { c: -1, cap: 1 } },
+            ints: { y: 1 },
+        }) as SolveResult;
+        expect(result.feasible).toBe(true);
+        expect(result.result).toBeCloseTo(2.5);
+    });
+});
