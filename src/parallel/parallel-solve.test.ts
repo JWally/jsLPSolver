@@ -232,6 +232,8 @@ describe("solver.SolveAsync (parallel branch-and-bound)", () => {
                 const syncRes = solver.Solve(loadSanityProblem(fileName)) as SolveResult;
                 const asyncRes = (await solver.SolveAsync(loadSanityProblem(fileName), {
                     workers: 4,
+                    // Override short fixture demo timeouts (e.g., LargeFarmMIP 3s) for ts-node worker boot under coverage
+                    timeout: 25_000,
                 })) as SolveResult;
 
                 expect(asyncRes.feasible).toBe(syncRes.feasible);
