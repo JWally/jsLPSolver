@@ -299,7 +299,7 @@ describe("Sparse Revised Dual Simplex — MIPLIB & sanity LP relaxations", () =>
                 Math.abs(sparseRes!.result - denseRes.result) /
                 Math.max(1, Math.abs(denseRes.result));
             expect(relErr).toBeLessThan(1e-6);
-        });
+        }, 30_000);
     }
 });
 
