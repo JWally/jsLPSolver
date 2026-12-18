@@ -6,7 +6,7 @@ import { describe, it, expect } from "vitest";
 import solver from "../solver";
 import Model from "../model";
 import { presolveRootTableau } from "./root-presolve";
-import { upperBoundOf } from "./bounds";
+import { upperBoundOf, lowerBoundOf } from "./bounds";
 
 let seed = 777;
 const random = (): number => (seed = (seed * 16807) % 2147483647) / 2147483647;
@@ -91,5 +91,41 @@ describe("presolveRootTableau", () => {
             const xEntry = tableau.matrix[row * tableau.width + tableau.colByVarIndex[x.index]];
             expect(yEntry / xEntry).toBeCloseTo(-cap[j], 9);
         }
+    });
+
+    it("deduces forced binary fixings via CSR binary probing on medium MIPs", () => {
+        // Build a 65-row binary model where x0 = 0 forces x1 = 1 (via cA: x0 + x1 >= 1)
+        // AND x0 = 0 forces x2 = 1 (via cB: x0 + x2 >= 1), while cC: x1 + x2 <= 1
+        // makes x0 = 0 infeasible! Single-row propagation cannot fix x0, only probing can.
+        const constraints: Record<string, { min?: number; max?: number }> = {
+            cA: { min: 1 },
+            cB: { min: 1 },
+            cC: { max: 1 },
+        };
+        const variables: Record<string, Record<string, number>> = {
+            x0: { cost: 10, cA: 1, cB: 1 },
+            x1: { cost: 1, cA: 1, cC: 1 },
+            x2: { cost: 1, cB: 1, cC: 1 },
+        };
+        const binaries: Record<string, 1> = { x0: 1, x1: 1, x2: 1 };
+        // Add 60 two-variable constraints so height >= 60 (single-variable rows become column bounds).
+        for (let i = 0; i < 61; i++) {
+            variables[`p${i}`] = { cost: 1 };
+            binaries[`p${i}`] = 1;
+        }
+        for (let i = 0; i < 60; i++) {
+            const cname = `pad${i}`;
+            constraints[cname] = { max: 2 };
+            variables[`p${i}`][cname] = 1;
+            variables[`p${i + 1}`][cname] = 1;
+        }
+        const def = { optimize: "cost", opType: "min", constraints, variables, binaries };
+        const m = new Model().loadJson(def as never);
+        m.tableau.setModel(m);
+        const outcome = presolveRootTableau(m.tableau);
+        expect(outcome.feasible).toBe(true);
+        const x0 = m.variables.find((v) => v.id === "x0")!;
+        expect(lowerBoundOf(m.tableau, x0.index)).toBe(1);
+        expect(upperBoundOf(m.tableau, x0.index)).toBe(1);
     });
 });

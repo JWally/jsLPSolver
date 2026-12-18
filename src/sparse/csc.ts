@@ -65,6 +65,18 @@ export interface SparseLP {
     origUpper: Float64Array;
     /** Unscaled CSC values for A (length nnz). */
     origColVal: Float64Array;
+
+    // ---- Optional MIP metadata (present for compiled MIPs) ----
+    /** 1 if structural column j is integer-constrained, 0 otherwise (length n). */
+    isInteger?: Uint8Array;
+    /** 1 if structural column j is binary (integer with bounds [0, 1]), 0 otherwise (length n). */
+    isBinary?: Uint8Array;
+    /** Indices of all integer structural columns. */
+    intVars?: Int32Array;
+    /** Unscaled CSR values corresponding to rowPtr/csrColIdx (length nnz). */
+    origCsrVal?: Float64Array;
+    /** Constant objective offset accumulated by presolve fixed-variable substitutions (min sense). */
+    objOffset?: number;
 }
 
 export type CompileResult =
@@ -104,6 +116,69 @@ export function isSparseEligible(model: ModelDefinition): boolean {
         }
     }
     return true;
+}
+
+/**
+ * Checks whether a JSON model is eligible for the sparse MIP branch-and-cut engine.
+ */
+export function isSparseMipEligible(model: ModelDefinition): boolean {
+    if (typeof model.optimize !== "string") return false;
+    if (model.external) return false;
+    if (!model.constraints || !model.variables) return false;
+    if (model.options?.keep_solutions) return false;
+    if (!hasTruthyFlag(model.ints) && !hasTruthyFlag(model.binaries)) return false;
+
+    const constraints = model.constraints;
+    for (const k in constraints) {
+        if (!hasOwn.call(constraints, k)) continue;
+        const c = constraints[k];
+        if (c && typeof c === "object") {
+            if (c.weight !== undefined || c.priority !== undefined) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+/**
+ * Fast heuristic for `engine: "auto"` on MIPs: routes to Sparse MIP only when
+ * the instance is large and sparse enough that sparse LU B&C beats dense B&C.
+ */
+export function shouldUseSparseMipAuto(model: ModelDefinition): boolean {
+    if (!isSparseMipEligible(model)) return false;
+
+    const constraints = model.constraints;
+    const variables = model.variables;
+    const cKeys = Object.keys(constraints);
+    const vKeys = Object.keys(variables);
+    const numRows = cKeys.length;
+    const numCols = vKeys.length;
+
+    if (numRows < 170 || numCols < 320) return false;
+    if (numRows * numCols < 90_000) return false;
+
+    // Count active (non-singleton) rows with zero per-column array allocations.
+    const objName = model.optimize as string;
+    const rowCounts: Record<string, number> = Object.create(null);
+    let nnz = 0;
+    let activeRows = 0;
+    const maxNnz = Math.floor(numRows * numCols * 0.02);
+
+    for (let j = 0; j < numCols; j++) {
+        const coeffs = variables[vKeys[j]];
+        for (const key in coeffs) {
+            if (key !== objName && coeffs[key] !== 0 && hasOwn.call(constraints, key)) {
+                nnz++;
+                const prev = rowCounts[key] || 0;
+                if (prev === 1) activeRows++;
+                rowCounts[key] = prev + 1;
+            }
+        }
+        if (nnz > maxNnz) return false;
+    }
+
+    return activeRows >= 170 && activeRows * numCols >= 60_000;
 }
 
 /**
@@ -477,6 +552,562 @@ export function compileSparseLP(model: ModelDefinition): CompileResult {
             colScale,
             costScale,
             origCost,
+            origLower,
+            origUpper,
+            origColVal,
+        },
+    };
+}
+
+/** A single sparse cutting plane `sum_k vals[k] * x[cols[k]] <= rhs` in unscaled coordinates. */
+export interface SparseCutRow {
+    cols: Int32Array;
+    vals: Float64Array;
+    rhs: number;
+}
+
+/** Unscaled CSC MIP data ready to be equilibrated and compiled into a SparseLP. */
+export interface UnscaledMipInput {
+    n: number;
+    m: number;
+    isMinimization: boolean;
+    varNames: string[];
+    colPtr: Int32Array;
+    rowIdx: Int32Array;
+    origColVal: Float64Array;
+    origCost: Float64Array;
+    varLb: Float64Array;
+    varUb: Float64Array;
+    rowLb: Float64Array;
+    rowUb: Float64Array;
+    isInteger: Uint8Array;
+    isBinary: Uint8Array;
+    objOffset?: number;
+}
+
+function buildCsrDual(
+    n: number,
+    m: number,
+    colPtr: Int32Array,
+    rowIdx: Int32Array,
+    colVal: Float64Array,
+    origColVal: Float64Array
+): { rowPtr: Int32Array; csrColIdx: Int32Array; csrVal: Float64Array; origCsrVal: Float64Array } {
+    const nnz = colVal.length;
+    const rowPtr = new Int32Array(m + 1);
+    for (let k = 0; k < nnz; k++) {
+        rowPtr[rowIdx[k] + 1]++;
+    }
+    for (let i = 0; i < m; i++) {
+        rowPtr[i + 1] += rowPtr[i];
+    }
+    const csrColIdx = new Int32Array(nnz);
+    const csrVal = new Float64Array(nnz);
+    const origCsrVal = new Float64Array(nnz);
+    const cursor = new Int32Array(rowPtr);
+    for (let j = 0; j < n; j++) {
+        const start = colPtr[j];
+        const end = colPtr[j + 1];
+        for (let k = start; k < end; k++) {
+            const pos = cursor[rowIdx[k]]++;
+            csrColIdx[pos] = j;
+            csrVal[pos] = colVal[k];
+            origCsrVal[pos] = origColVal[k];
+        }
+    }
+    return { rowPtr, csrColIdx, csrVal, origCsrVal };
+}
+
+function collectIntVars(isInteger: Uint8Array): Int32Array {
+    let count = 0;
+    for (let j = 0; j < isInteger.length; j++) {
+        if (isInteger[j] === 1) count++;
+    }
+    const intVars = new Int32Array(count);
+    let idx = 0;
+    for (let j = 0; j < isInteger.length; j++) {
+        if (isInteger[j] === 1) intVars[idx++] = j;
+    }
+    return intVars;
+}
+
+/**
+ * Build a power-of-2 Ruiz-equilibrated SparseLP (including MIP metadata & unscaled CSR)
+ * from unscaled CSC arrays. Used by both `compileSparseMip` and `sparse-presolve`.
+ */
+export function buildSparseLPFromUnscaled(input: UnscaledMipInput): SparseLP {
+    const { n, m, colPtr, rowIdx, origColVal, origCost, varLb, varUb, rowLb, rowUb } = input;
+    const totalVars = n + m;
+    const nnz = origColVal.length;
+
+    const { rowScale, colScale, costScale } = computeScaling(
+        n,
+        m,
+        colPtr,
+        rowIdx,
+        origColVal,
+        origCost
+    );
+
+    const colVal = new Float64Array(nnz);
+    for (let j = 0; j < n; j++) {
+        const cs = colScale[j];
+        const start = colPtr[j];
+        const end = colPtr[j + 1];
+        for (let k = start; k < end; k++) {
+            colVal[k] = origColVal[k] * rowScale[rowIdx[k]] * cs;
+        }
+    }
+
+    const { rowPtr, csrColIdx, csrVal, origCsrVal } = buildCsrDual(
+        n,
+        m,
+        colPtr,
+        rowIdx,
+        colVal,
+        origColVal
+    );
+
+    const cost = new Float64Array(totalVars);
+    const lower = new Float64Array(totalVars);
+    const upper = new Float64Array(totalVars);
+    const origLower = new Float64Array(totalVars);
+    const origUpper = new Float64Array(totalVars);
+
+    for (let j = 0; j < n; j++) {
+        const cs = colScale[j];
+        cost[j] = origCost[j] * cs * costScale;
+        origLower[j] = varLb[j];
+        origUpper[j] = varUb[j];
+        lower[j] = varLb[j] === -Infinity ? -Infinity : varLb[j] / cs;
+        upper[j] = varUb[j] === Infinity ? Infinity : varUb[j] / cs;
+    }
+    for (let i = 0; i < m; i++) {
+        const rs = rowScale[i];
+        origLower[n + i] = rowLb[i];
+        origUpper[n + i] = rowUb[i];
+        lower[n + i] = rowLb[i] === -Infinity ? -Infinity : rowLb[i] * rs;
+        upper[n + i] = rowUb[i] === Infinity ? Infinity : rowUb[i] * rs;
+    }
+
+    return {
+        n,
+        m,
+        totalVars,
+        isMinimization: input.isMinimization,
+        varNames: input.varNames,
+        colPtr,
+        rowIdx,
+        colVal,
+        rowPtr,
+        csrColIdx,
+        csrVal,
+        origCsrVal,
+        cost,
+        lower,
+        upper,
+        rowScale,
+        colScale,
+        costScale,
+        origCost,
+        origLower,
+        origUpper,
+        origColVal,
+        isInteger: input.isInteger,
+        isBinary: input.isBinary,
+        intVars: collectIntVars(input.isInteger),
+        objOffset: input.objOffset ?? 0,
+    };
+}
+
+/**
+ * Compile a JSON MIP ModelDefinition into a scaled SparseLP with integer/binary metadata.
+ * Folds singleton constraints into variable bounds and tightens integer bounds to integers.
+ */
+export function compileSparseMip(model: ModelDefinition): CompileResult {
+    const isMinimization = model.opType !== "max";
+    const objName = model.optimize as string;
+    const varNames = Object.keys(model.variables);
+    const n = varNames.length;
+    const cNames = Object.keys(model.constraints);
+    const unrestricted = model.unrestricted ?? {};
+    const intsMap = model.ints ?? {};
+    const binsMap = model.binaries ?? {};
+
+    const cMap = parseConstraintBounds(model.constraints, cNames);
+    if (!cMap) return { status: "fallback" };
+
+    let objectiveIsAttribute = false;
+    for (let j = 0; j < n; j++) {
+        if (hasOwn.call(model.variables[varNames[j]], objName)) {
+            objectiveIsAttribute = true;
+            break;
+        }
+    }
+    const objectiveIsVariable = !objectiveIsAttribute && varNames.includes(objName);
+
+    const origCost = new Float64Array(n);
+    const varLb = new Float64Array(n);
+    const varUb = new Float64Array(n);
+    const isInteger = new Uint8Array(n);
+    const isBinary = new Uint8Array(n);
+
+    for (let j = 0; j < n; j++) {
+        const vName = varNames[j];
+        const bin = Boolean(binsMap[vName]);
+        const intFlag = Boolean(intsMap[vName]) || bin;
+        isInteger[j] = intFlag ? 1 : 0;
+        varLb[j] = bin ? 0 : unrestricted[vName] ? -Infinity : 0;
+        varUb[j] = bin ? 1 : Infinity;
+
+        const coeffs = model.variables[vName];
+        const rawCost = objectiveIsVariable ? (vName === objName ? 1 : 0) : coeffs[objName] || 0;
+        if (!Number.isFinite(rawCost)) return { status: "fallback" };
+        origCost[j] = isMinimization ? rawCost : -rawCost;
+
+        const keys = Object.keys(coeffs);
+        for (let k = 0; k < keys.length; k++) {
+            const key = keys[k];
+            if (key === objName) continue;
+            const entry = cMap.get(key);
+            if (!entry) continue;
+            const val = coeffs[key];
+            if (!Number.isFinite(val)) return { status: "fallback" };
+            if (val === 0) continue;
+            if (entry.nnz === 0) {
+                entry.firstCol = j;
+                entry.firstCoeff = val;
+            }
+            entry.nnz++;
+        }
+    }
+
+    const activeRowId = new Map<string, number>();
+    const activeRowLb: number[] = [];
+    const activeRowUb: number[] = [];
+
+    for (const [name, c] of cMap) {
+        if (c.lb > c.ub + BOUND_TOL) return { status: "infeasible" };
+        if (c.nnz === 0) {
+            if (0 < c.lb - BOUND_TOL || 0 > c.ub + BOUND_TOL) {
+                return { status: "infeasible" };
+            }
+            continue;
+        }
+        if (c.nnz === 1) {
+            const col = c.firstCol;
+            const a = c.firstCoeff;
+            let newLb = -Infinity;
+            let newUb = Infinity;
+            if (a > 0) {
+                if (c.lb > -Infinity) newLb = c.lb / a;
+                if (c.ub < Infinity) newUb = c.ub / a;
+            } else {
+                if (c.ub < Infinity) newLb = c.ub / a;
+                if (c.lb > -Infinity) newUb = c.lb / a;
+            }
+            if (newLb > varLb[col]) varLb[col] = newLb;
+            if (newUb < varUb[col]) varUb[col] = newUb;
+            continue;
+        }
+        activeRowId.set(name, activeRowLb.length);
+        activeRowLb.push(c.lb);
+        activeRowUb.push(c.lb > c.ub ? c.lb : c.ub);
+    }
+
+    // Tighten integer bounds to integers and detect binary variables [0, 1].
+    for (let j = 0; j < n; j++) {
+        if (isInteger[j] === 1) {
+            if (varLb[j] > -Infinity) varLb[j] = Math.ceil(varLb[j] - BOUND_TOL);
+            if (varUb[j] < Infinity) varUb[j] = Math.floor(varUb[j] + BOUND_TOL);
+        }
+        if (varLb[j] > varUb[j] + BOUND_TOL) return { status: "infeasible" };
+        if (varLb[j] > varUb[j]) varUb[j] = varLb[j];
+        if (isInteger[j] === 1 && varLb[j] === 0 && varUb[j] === 1) {
+            isBinary[j] = 1;
+        }
+    }
+
+    const m = activeRowLb.length;
+    const colPtr = new Int32Array(n + 1);
+    for (let j = 0; j < n; j++) {
+        const coeffs = model.variables[varNames[j]];
+        const keys = Object.keys(coeffs);
+        let count = 0;
+        for (let k = 0; k < keys.length; k++) {
+            const key = keys[k];
+            if (key === objName) continue;
+            if (coeffs[key] !== 0 && activeRowId.has(key)) count++;
+        }
+        colPtr[j + 1] = colPtr[j] + count;
+    }
+
+    const nnz = colPtr[n];
+    const rowIdx = new Int32Array(nnz);
+    const origColVal = new Float64Array(nnz);
+    for (let j = 0; j < n; j++) {
+        const coeffs = model.variables[varNames[j]];
+        const keys = Object.keys(coeffs);
+        let pos = colPtr[j];
+        for (let k = 0; k < keys.length; k++) {
+            const key = keys[k];
+            if (key === objName) continue;
+            const val = coeffs[key];
+            if (val === 0) continue;
+            const r = activeRowId.get(key);
+            if (r !== undefined) {
+                rowIdx[pos] = r;
+                origColVal[pos] = val;
+                pos++;
+            }
+        }
+    }
+
+    const rowLb = Float64Array.from(activeRowLb);
+    const rowUb = Float64Array.from(activeRowUb);
+
+    return {
+        status: "ok",
+        lp: buildSparseLPFromUnscaled({
+            n,
+            m,
+            isMinimization,
+            varNames,
+            colPtr,
+            rowIdx,
+            origColVal,
+            origCost,
+            varLb,
+            varUb,
+            rowLb,
+            rowUb,
+            isInteger,
+            isBinary,
+        }),
+    };
+}
+
+/**
+ * Append sparse cutting planes `a^T x <= rhs` to an existing SparseLP while
+ * preserving exact existing `colScale`, `costScale`, and `rowScale[0..m-1]`
+ * so any dual-feasible basis stays immediately dual feasible with basic cut slacks.
+ */
+export function appendCutRowsToSparseLP(lp: SparseLP, cuts: SparseCutRow[]): SparseLP {
+    const kCuts = cuts.length;
+    if (kCuts === 0) return lp;
+
+    const n = lp.n;
+    const oldM = lp.m;
+    const newM = oldM + kCuts;
+    const newTotal = n + newM;
+
+    const rowScale = new Float64Array(newM);
+    rowScale.set(lp.rowScale);
+
+    // Count added nonzeros per structural column and compute power-of-2 scale per cut row.
+    const addColCount = new Int32Array(n);
+    let addedNnz = 0;
+    for (let c = 0; c < kCuts; c++) {
+        const cut = cuts[c];
+        let maxAbs = 0;
+        for (let p = 0; p < cut.cols.length; p++) {
+            const j = cut.cols[p];
+            addColCount[j]++;
+            const v = Math.abs(cut.vals[p]) * lp.colScale[j];
+            if (v > maxAbs) maxAbs = v;
+        }
+        addedNnz += cut.cols.length;
+        rowScale[oldM + c] = maxAbs > 0 ? 1 / nearestPow2(maxAbs) : 1;
+    }
+
+    const oldNnz = lp.origColVal.length;
+    const newNnz = oldNnz + addedNnz;
+    const colPtr = new Int32Array(n + 1);
+    for (let j = 0; j < n; j++) {
+        colPtr[j + 1] = colPtr[j] + (lp.colPtr[j + 1] - lp.colPtr[j]) + addColCount[j];
+    }
+
+    const rowIdx = new Int32Array(newNnz);
+    const colVal = new Float64Array(newNnz);
+    const origColVal = new Float64Array(newNnz);
+    const cursor = new Int32Array(n);
+
+    // Copy existing CSC entries
+    for (let j = 0; j < n; j++) {
+        const oldStart = lp.colPtr[j];
+        const oldEnd = lp.colPtr[j + 1];
+        const dst = colPtr[j];
+        const len = oldEnd - oldStart;
+        rowIdx.set(lp.rowIdx.subarray(oldStart, oldEnd), dst);
+        colVal.set(lp.colVal.subarray(oldStart, oldEnd), dst);
+        origColVal.set(lp.origColVal.subarray(oldStart, oldEnd), dst);
+        cursor[j] = dst + len;
+    }
+
+    // Append new cut entries
+    for (let c = 0; c < kCuts; c++) {
+        const cut = cuts[c];
+        const r = oldM + c;
+        const rs = rowScale[r];
+        for (let p = 0; p < cut.cols.length; p++) {
+            const j = cut.cols[p];
+            const pos = cursor[j]++;
+            const raw = cut.vals[p];
+            rowIdx[pos] = r;
+            origColVal[pos] = raw;
+            colVal[pos] = raw * rs * lp.colScale[j];
+        }
+    }
+
+    const { rowPtr, csrColIdx, csrVal, origCsrVal } = buildCsrDual(
+        n,
+        newM,
+        colPtr,
+        rowIdx,
+        colVal,
+        origColVal
+    );
+
+    const cost = new Float64Array(newTotal);
+    cost.set(lp.cost);
+    const lower = new Float64Array(newTotal);
+    lower.set(lp.lower);
+    const upper = new Float64Array(newTotal);
+    upper.set(lp.upper);
+    const origLower = new Float64Array(newTotal);
+    origLower.set(lp.origLower);
+    const origUpper = new Float64Array(newTotal);
+    origUpper.set(lp.origUpper);
+
+    for (let c = 0; c < kCuts; c++) {
+        const lv = n + oldM + c;
+        const rs = rowScale[oldM + c];
+        const rhs = cuts[c].rhs;
+        origLower[lv] = -Infinity;
+        origUpper[lv] = rhs;
+        lower[lv] = -Infinity;
+        upper[lv] = rhs * rs;
+    }
+
+    return {
+        ...lp,
+        m: newM,
+        totalVars: newTotal,
+        colPtr,
+        rowIdx,
+        colVal,
+        rowPtr,
+        csrColIdx,
+        csrVal,
+        origCsrVal,
+        cost,
+        lower,
+        upper,
+        rowScale,
+        origLower,
+        origUpper,
+        origColVal,
+    };
+}
+
+/**
+ * Remove inactive rows (where `keepRowMask[i] === 0`) while preserving exact
+ * scaling factors for all kept rows and columns.
+ */
+export function removeRowsFromSparseLP(
+    lp: SparseLP,
+    keepRowMask: Uint8Array
+): { lp: SparseLP; oldToNewRow: Int32Array } {
+    const n = lp.n;
+    const oldM = lp.m;
+    const oldToNewRow = new Int32Array(oldM).fill(-1);
+    let newM = 0;
+    for (let i = 0; i < oldM; i++) {
+        if (keepRowMask[i] === 1) oldToNewRow[i] = newM++;
+    }
+    if (newM === oldM) {
+        return { lp, oldToNewRow };
+    }
+
+    const newTotal = n + newM;
+    const rowScale = new Float64Array(newM);
+    for (let i = 0; i < oldM; i++) {
+        const nr = oldToNewRow[i];
+        if (nr !== -1) rowScale[nr] = lp.rowScale[i];
+    }
+
+    const colPtr = new Int32Array(n + 1);
+    for (let j = 0; j < n; j++) {
+        let count = 0;
+        for (let k = lp.colPtr[j]; k < lp.colPtr[j + 1]; k++) {
+            if (oldToNewRow[lp.rowIdx[k]] !== -1) count++;
+        }
+        colPtr[j + 1] = colPtr[j] + count;
+    }
+    const newNnz = colPtr[n];
+    const rowIdx = new Int32Array(newNnz);
+    const colVal = new Float64Array(newNnz);
+    const origColVal = new Float64Array(newNnz);
+    for (let j = 0; j < n; j++) {
+        let pos = colPtr[j];
+        for (let k = lp.colPtr[j]; k < lp.colPtr[j + 1]; k++) {
+            const nr = oldToNewRow[lp.rowIdx[k]];
+            if (nr !== -1) {
+                rowIdx[pos] = nr;
+                colVal[pos] = lp.colVal[k];
+                origColVal[pos] = lp.origColVal[k];
+                pos++;
+            }
+        }
+    }
+
+    const { rowPtr, csrColIdx, csrVal, origCsrVal } = buildCsrDual(
+        n,
+        newM,
+        colPtr,
+        rowIdx,
+        colVal,
+        origColVal
+    );
+
+    const cost = new Float64Array(newTotal);
+    const lower = new Float64Array(newTotal);
+    const upper = new Float64Array(newTotal);
+    const origLower = new Float64Array(newTotal);
+    const origUpper = new Float64Array(newTotal);
+
+    cost.set(lp.cost.subarray(0, n));
+    lower.set(lp.lower.subarray(0, n));
+    upper.set(lp.upper.subarray(0, n));
+    origLower.set(lp.origLower.subarray(0, n));
+    origUpper.set(lp.origUpper.subarray(0, n));
+
+    for (let i = 0; i < oldM; i++) {
+        const nr = oldToNewRow[i];
+        if (nr === -1) continue;
+        lower[n + nr] = lp.lower[n + i];
+        upper[n + nr] = lp.upper[n + i];
+        origLower[n + nr] = lp.origLower[n + i];
+        origUpper[n + nr] = lp.origUpper[n + i];
+    }
+
+    return {
+        oldToNewRow,
+        lp: {
+            ...lp,
+            m: newM,
+            totalVars: newTotal,
+            colPtr,
+            rowIdx,
+            colVal,
+            rowPtr,
+            csrColIdx,
+            csrVal,
+            origCsrVal,
+            cost,
+            lower,
+            upper,
+            rowScale,
             origLower,
             origUpper,
             origColVal,

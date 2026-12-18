@@ -118,6 +118,11 @@ export function restore(this: Tableau): void {
         this.rowByVarIndex[v] = savedRows[v];
         this.colByVarIndex[v] = savedCols[v];
     }
+    this.rowByVarIndex.length = this.nVars;
+    this.colByVarIndex.length = this.nVars;
+    if (save.availableIndexes !== undefined) {
+        this.availableIndexes = save.availableIndexes.slice();
+    }
 
     restoreBounds(this, captureBounds(save));
 

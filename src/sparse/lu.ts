@@ -163,6 +163,18 @@ export class SparseLU {
         return false;
     }
 
+    /** Capture current append-only PFI eta checkpoint for zero-refactor probe rollback. */
+    getEtaCheckpoint(): { etaCount: number; etaNnz: number } {
+        return { etaCount: this.etaCount, etaNnz: this.etaNnz };
+    }
+
+    /** Truncate PFI etas back to a previously captured checkpoint (valid if no refactor occurred). */
+    rollbackEtas(etaCount: number, etaNnz: number): void {
+        this.etaCount = etaCount;
+        this.etaNnz = etaNnz;
+        this.etaStart[etaCount] = etaNnz;
+    }
+
     /** Append a PFI eta vector for replacing basis column `pivotRow` with `alpha_q`. */
     addEta(pivotRow: number, colVal: Float64Array, colIdx: Int32Array, colNnz: number): void {
         const piv = colVal[pivotRow];

@@ -231,6 +231,43 @@ describe("BranchMinHeap", () => {
             // a (10) is largest
             expect(heap.pop()).toBe(a);
         });
+
+        it("breaks ties by shallower depth then FIFO when preferShallow is enabled", () => {
+            const shallowHeap = new BranchMinHeap(16, true);
+            const deep = {
+                relaxedEvaluation: 5,
+                cuts: [
+                    { type: "max" as const, varIndex: 1, value: 0 },
+                    { type: "min" as const, varIndex: 2, value: 1 },
+                ],
+            };
+            const shallowFirst = {
+                relaxedEvaluation: 5,
+                cuts: [{ type: "max" as const, varIndex: 1, value: 0 }],
+            };
+            const shallowSecond = {
+                relaxedEvaluation: 5,
+                cuts: [{ type: "min" as const, varIndex: 1, value: 1 }],
+            };
+            const better = {
+                relaxedEvaluation: 4,
+                cuts: [
+                    { type: "max" as const, varIndex: 1, value: 0 },
+                    { type: "min" as const, varIndex: 2, value: 1 },
+                    { type: "max" as const, varIndex: 3, value: 0 },
+                ],
+            };
+
+            shallowHeap.push(deep);
+            shallowHeap.push(shallowFirst);
+            shallowHeap.push(shallowSecond);
+            shallowHeap.push(better);
+
+            expect(shallowHeap.pop()).toBe(better);
+            expect(shallowHeap.pop()).toBe(shallowFirst);
+            expect(shallowHeap.pop()).toBe(shallowSecond);
+            expect(shallowHeap.pop()).toBe(deep);
+        });
     });
 
     describe("heap property maintenance", () => {

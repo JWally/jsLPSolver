@@ -25,6 +25,7 @@ import {
     readSharedBest,
     requestStop,
     setIdleWorkers,
+    setQueuedWork,
     type SharedState,
 } from "./shared-state";
 import { hydrateNodeSnapshot, serializeRootTableau } from "./serialize";
@@ -169,12 +170,14 @@ async function runParallelWorkers(config: CoordinatorConfig): Promise<ParallelPh
     const serializedTableau = serializeRootTableau(tableau);
     const shared: SharedState = createSharedState(config.initialBestEval);
     const cannotImprove = buildPruneCheck(model);
+    const rootBound =
+        tableau.savedState !== null ? tableau.savedState.matrix[0] : tableau.bestPossibleEval;
     const tolerance = model.tolerance ?? 0;
     const acceptableThreshold = model.isMinimization
         ? tableau.bestPossibleEval * (1 + tolerance)
         : tableau.bestPossibleEval * (1 - tolerance);
 
-    const queue = new BranchMinHeap(Math.max(64, frontier.length * 2));
+    const queue = new BranchMinHeap(Math.max(64, frontier.length * 2), true);
     for (let i = 0; i < frontier.length; i++) {
         queue.push(workNodeToBranch(frontier[i]));
     }
@@ -212,7 +215,9 @@ async function runParallelWorkers(config: CoordinatorConfig): Promise<ParallelPh
         };
 
         const updateStarvingCount = (): void => {
-            const starving = queue.isEmpty() && !isStopped(shared) ? idleStack.length : 0;
+            const qLen = queue.length;
+            setQueuedWork(shared, qLen);
+            const starving = qLen === 0 && !isStopped(shared) ? idleStack.length : 0;
             setIdleWorkers(shared, starving);
         };
 
@@ -246,7 +251,10 @@ async function runParallelWorkers(config: CoordinatorConfig): Promise<ParallelPh
                 if (msg.evaluation < bestEvaluation) {
                     bestEvaluation = msg.evaluation;
                     bestSnapshot = hydrateNodeSnapshot(msg.snapshot);
-                    if (tolerance > 0 && bestEvaluation < acceptableThreshold) {
+                    if (
+                        cannotImprove(rootBound, bestEvaluation) ||
+                        (tolerance > 0 && bestEvaluation < acceptableThreshold)
+                    ) {
                         requestStop(shared);
                     }
                 }
@@ -309,8 +317,11 @@ async function runParallelWorkers(config: CoordinatorConfig): Promise<ParallelPh
         }
     });
 
+    let canRecycle = false;
     try {
-        return await resultPromise;
+        const res = await resultPromise;
+        canRecycle = activeTasks === 0;
+        return res;
     } finally {
         if (timeoutHandle !== null) {
             clearTimeout(timeoutHandle);
@@ -319,7 +330,7 @@ async function runParallelWorkers(config: CoordinatorConfig): Promise<ParallelPh
             clearTimeout(graceHandle);
         }
         if (pool !== null) {
-            await (pool as WorkerPool).terminate();
+            await (pool as WorkerPool).terminate(canRecycle);
         }
     }
 }
@@ -360,8 +371,8 @@ export async function solveParallel(
         mode: "root",
         hasTimeout,
         terminalTime,
-        targetFrontier: Math.max(workerCount * 2, 12),
-        maxRootNodes: Math.max(workerCount * 4, 24),
+        targetFrontier: Math.max(workerCount * 3, 16),
+        maxRootNodes: Math.max(workerCount * 6, 36),
         maxRootExpandMs: 120,
         rootObservations: observations,
         rootPaused: false,
@@ -376,13 +387,14 @@ export async function solveParallel(
     }
 
     // Phase 2: Multi-core parallel tree exploration with lock-free incumbent & work-stealing.
+    const activeWorkerCount = Math.min(workerCount, rootCtx.rootFrontier.length);
     const parallelResult = await runParallelWorkers({
         model,
         frontier: rootCtx.rootFrontier,
         observations,
         initialBestEval: rootCtx.rootBestEvaluation ?? Infinity,
         initialBestSnapshot: rootCtx.rootBestSnapshot ?? null,
-        workerCount,
+        workerCount: activeWorkerCount,
         hasTimeout,
         terminalTime,
     });

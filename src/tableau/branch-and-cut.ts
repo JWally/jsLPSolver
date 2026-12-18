@@ -36,6 +36,7 @@ import {
     separateMirCuts,
     type OriginalRows,
 } from "./mir";
+import { runFeasibilityPump, runFractionalDive, runRins, type HeuristicResult } from "./heuristics";
 
 /**
  * Interface for branch-and-cut solver services.
@@ -363,7 +364,9 @@ export function createBranchAndCutService(): BranchAndCutService {
         const MAX_STRONG_CANDIDATES = 10;
         let strongPivots = parallelCtx?.strongPivots ?? 0;
         const strongAllowance =
-            isWorkerParallel && parallelCtx?.workerCount ? 2e8 / parallelCtx.workerCount : 2e8;
+            isWorkerParallel && parallelCtx?.workerCount
+                ? Math.max(2e8 / parallelCtx.workerCount, 6e7)
+                : 2e8;
         const candidateIndex: number[] = [];
         const candidateValue: number[] = [];
         const candidateFraction: number[] = [];
@@ -630,13 +633,18 @@ export function createBranchAndCutService(): BranchAndCutService {
             relaxNoise: boolean,
             rounds = ROOT_CUT_ROUNDS,
             age = false,
-            includeMir = true
+            includeMir = true,
+            maxStall = PROBE_STALL,
+            maxActive = Infinity,
+            minGainFactor = ROOT_CUT_MIN_GAIN
         ): boolean => {
-            const cutBudget = firstCutRow - 1;
+            const cutBudget = Math.min(firstCutRow - 1, maxActive);
             let total = 0;
             let stalled = 0;
             for (let round = 0; round < rounds && total < cutBudget; round++) {
+                if (hasTimeout && Date.now() >= terminalTime) break;
                 if (age) total = tableau.height - firstCutRow;
+                if (total >= cutBudget) break;
                 const before = tableau.evaluation;
                 const perRound = Math.min(cutBudget - total, Math.max(10, cutBudget >> 2));
                 let added = addGomoryCuts(tableau, perRound, relaxNoise);
@@ -652,17 +660,18 @@ export function createBranchAndCutService(): BranchAndCutService {
                 tableau.simplex();
                 if (!tableau.feasible) return false;
                 const gain = tableau.evaluation - before;
+                const relThreshold = minGainFactor * Math.max(1, Math.abs(tableau.evaluation));
                 if (age) {
                     if (tableau.isIntegral()) break;
                     removeSlackCuts(tableau, firstCutRow);
-                    if (gain < ROOT_CUT_MIN_GAIN * Math.max(1, Math.abs(tableau.evaluation))) {
-                        if (++stalled >= PROBE_STALL) break;
+                    if (gain < relThreshold) {
+                        if (++stalled >= maxStall) break;
                     } else {
                         stalled = 0;
                     }
                     continue;
                 }
-                if (gain < ROOT_CUT_MIN_GAIN * Math.max(1, Math.abs(tableau.evaluation))) break;
+                if (gain < relThreshold) break;
             }
             return true;
         };
@@ -736,16 +745,72 @@ export function createBranchAndCutService(): BranchAndCutService {
             const afterSparseRow = tableau.height;
             const afterSparseEval = tableau.evaluation;
             const beforeGomory = afterSparseRow > firstCutRow ? takeSnapshot() : null;
+            const isFlatRoot = Math.abs(rootEvaluation) < 1e-9;
+            let ranAgedRelaxed = false;
             takeRangeRejections();
-            if (!runCutRounds(afterSparseRow, false, ROOT_CUT_ROUNDS, false, !useSparseLoop)) {
-                if (beforeGomory !== null) releaseSnapshot(beforeGomory);
-                releaseSnapshot(beforeCuts);
-                return;
+            if (isFlatRoot) {
+                // Zero/flat-objective MIP (e.g. pure 0-1 feasibility): run aged GMI
+                // rounds with noise relaxation to tighten the fractional relaxation
+                // even though the objective bound cannot rise above 0.
+                ranAgedRelaxed = true;
+                if (
+                    !runCutRounds(
+                        afterSparseRow,
+                        true,
+                        10,
+                        true,
+                        !useSparseLoop,
+                        3,
+                        32,
+                        ROOT_CUT_MIN_GAIN
+                    )
+                ) {
+                    if (beforeGomory !== null) releaseSnapshot(beforeGomory);
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+            } else {
+                if (!runCutRounds(afterSparseRow, false, ROOT_CUT_ROUNDS, false, !useSparseLoop)) {
+                    if (beforeGomory !== null) releaseSnapshot(beforeGomory);
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+                // Adaptive extension: if the initial 3 rounds closed substantial
+                // relative bound (> 10%), continue aged GMI rounds while each
+                // round still improves the bound by >= 0.05% (e.g. p0548), keeping
+                // slack cuts aged out so fast instances (bell5, p0282) stay lean.
+                const initialGain = tableau.evaluation - afterSparseEval;
+                if (
+                    useSparseLoop &&
+                    !tableau.isIntegral() &&
+                    initialGain >= 0.1 * Math.max(1, Math.abs(afterSparseEval))
+                ) {
+                    ranAgedRelaxed = true;
+                    removeSlackCuts(tableau, afterSparseRow);
+                    if (
+                        !runCutRounds(
+                            afterSparseRow,
+                            true,
+                            16,
+                            true,
+                            false,
+                            3,
+                            120,
+                            ROOT_CUT_MIN_GAIN
+                        )
+                    ) {
+                        if (beforeGomory !== null) releaseSnapshot(beforeGomory);
+                        releaseSnapshot(beforeCuts);
+                        return;
+                    }
+                }
             }
-            const lostMostCuts = takeRangeRejections() > tableau.height - afterSparseRow;
+            const lostMostCuts =
+                !ranAgedRelaxed && takeRangeRejections() > tableau.height - afterSparseRow;
             if ((lostMostCuts || aggressiveRootCuts) && !tableau.isIntegral()) {
                 const plain = takeSnapshot();
                 const plainEvaluation = tableau.evaluation;
+                const plainHeight = tableau.height;
                 const plainPivots = tableau.pivotCount;
                 tableau.loadSnapshot(beforeGomory ?? beforeCuts);
                 tableau.feasible = true;
@@ -754,10 +819,21 @@ export function createBranchAndCutService(): BranchAndCutService {
                     afterSparseRow,
                     true,
                     PROBE_ROUNDS,
-                    aggressiveRootCuts,
+                    aggressiveRootCuts || lostMostCuts,
                     !useSparseLoop
                 );
-                if (!feasible || tableau.isIntegral() || aggressiveRootCuts) {
+                const relaxedImproved =
+                    feasible &&
+                    (tableau.isIntegral() ||
+                        aggressiveRootCuts ||
+                        (lostMostCuts &&
+                            (tableau.evaluation >
+                                plainEvaluation + 1e-5 * Math.max(1, Math.abs(plainEvaluation)) ||
+                                (tableau.height < plainHeight &&
+                                    tableau.evaluation >=
+                                        plainEvaluation -
+                                            0.01 * Math.max(1, Math.abs(plainEvaluation))))));
+                if (!feasible || relaxedImproved) {
                     if (feasible && !tableau.isIntegral()) {
                         removeSlackCuts(tableau, firstCutRow);
                     }
@@ -777,7 +853,11 @@ export function createBranchAndCutService(): BranchAndCutService {
                 const slack = 1e-6 * Math.max(1, Math.abs(bound));
                 return Math.ceil((bound - slack) / objectiveStep) * objectiveStep;
             };
-            if (objectiveIsIntegral && roundedUp(tableau.evaluation) <= roundedUp(rootEvaluation)) {
+            if (
+                objectiveIsIntegral &&
+                !isFlatRoot &&
+                roundedUp(tableau.evaluation) <= roundedUp(rootEvaluation)
+            ) {
                 tableau.loadSnapshot(beforeCuts);
                 tableau.feasible = true;
                 tableau.evaluation = rootEvaluation;
@@ -808,9 +888,9 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (idleCount <= 0) return;
             const maxDonate =
                 diveBranch !== null
-                    ? Math.min(Math.ceil(liveOpen / 2), idleCount * 2)
+                    ? Math.min(Math.ceil(liveOpen / 2), idleCount)
                     : liveOpen >= 2
-                      ? Math.min(Math.floor(liveOpen / 2), idleCount * 2)
+                      ? Math.min(Math.floor(liveOpen / 2), idleCount)
                       : 0;
             if (maxDonate <= 0) return;
             const donated: WorkNode[] = [];
@@ -837,6 +917,146 @@ export function createBranchAndCutService(): BranchAndCutService {
             }
         };
 
+        const yieldAllOpenNodes = (): void => {
+            const donated: WorkNode[] = [];
+            if (diveBranch !== null && !cannotImprove(diveBranch.relaxedEvaluation)) {
+                donated.push(toWorkNode(diveBranch));
+            }
+            diveBranch = null;
+            diveCut = null;
+            let candidate = nextFromHeap();
+            while (candidate !== undefined) {
+                candidate.done = true;
+                liveOpen--;
+                if (candidate.parentSnapshot) {
+                    snapshotBytes -= candidate.parentSnapshot.matrix.byteLength;
+                    releaseSnapshot(candidate.parentSnapshot);
+                    candidate.parentSnapshot = null;
+                }
+                if (!cannotImprove(candidate.relaxedEvaluation)) {
+                    donated.push(toWorkNode(candidate));
+                }
+                candidate = nextFromHeap();
+            }
+            recentSiblings.length = 0;
+            liveOpen = 0;
+            if (donated.length > 0 && parallelCtx?.onDonate) {
+                parallelCtx.onDonate(donated);
+            }
+        };
+
+        let ranFallbackPump = false;
+        const recordIncumbentValues = (): void => {
+            const integerVariables = tableau.model.integerVariables;
+            if (incumbentValues === null || incumbentValues.length <= tableau.lastElementIndex) {
+                incumbentValues = new Float64Array(tableau.lastElementIndex + 1);
+            }
+            for (let i = 0; i < integerVariables.length; i++) {
+                const index = integerVariables[i].index;
+                incumbentValues[index] = Math.round(actualValue(tableau, index));
+            }
+        };
+        const installHeuristicHit = (hit: HeuristicResult): void => {
+            const prevBest = bestSnapshot;
+            bestSnapshot = hit.snapshot;
+            if (prevBest !== null) releaseSnapshot(prevBest);
+            bestEvaluation = hit.evaluation;
+            tableau.__isIntegral = true;
+            tableau.loadSnapshot(hit.snapshot);
+            recordIncumbentValues();
+            if (isWorkerParallel && parallelCtx?.onIncumbent) {
+                parallelCtx.onIncumbent(bestEvaluation, bestSnapshot);
+            }
+        };
+        const runRootDive = (nodeEvaluation: number): boolean => {
+            if (!strongBranching || nOptionalObjectives > 0 || bestEvaluation < Infinity) {
+                return false;
+            }
+            const h = tableau.height;
+            if (h < 60 || h * tableau.width > 600_000) return false;
+            const savedPivotCount = tableau.pivotCount;
+            const nodeSnap = takeSnapshot();
+            const hit = runFractionalDive(tableau, nodeSnap, bestEvaluation, {
+                maxSteps: 80,
+                maxPivots: 500,
+                stepPivotLimit: 50,
+                terminalTime: hasTimeout ? terminalTime : 1e99,
+            });
+            let pruned = false;
+            if (hit !== null && hit.evaluation < bestEvaluation) {
+                installHeuristicHit(hit);
+                if (cannotImprove(nodeEvaluation)) pruned = true;
+            }
+            tableau.loadSnapshot(nodeSnap);
+            releaseSnapshot(nodeSnap);
+            tableau.feasible = true;
+            tableau.bounded = true;
+            tableau.evaluation = nodeEvaluation;
+            tableau.pivotCount = savedPivotCount;
+            return pruned;
+        };
+        const runTreeHeuristics = (nodeEvaluation: number): boolean => {
+            if (!strongBranching || nOptionalObjectives > 0 || isRootParallel) return false;
+            const h = tableau.height;
+            const cells = h * tableau.width;
+            const wantPump =
+                !ranFallbackPump &&
+                !isWorkerParallel &&
+                bestEvaluation === Infinity &&
+                iterations === 80 &&
+                h >= 60 &&
+                cells <= 500_000 &&
+                tableau.savedState !== null;
+            const wantRins =
+                incumbentValues !== null &&
+                bestEvaluation < Infinity &&
+                iterations >= 500 &&
+                iterations % 500 === 0 &&
+                h >= 120 &&
+                cells <= 400_000;
+            if (!wantPump && !wantRins) return false;
+
+            const savedPivotCount = tableau.pivotCount;
+            const nodeSnap = takeSnapshot();
+            let pruned = false;
+
+            if (wantPump) {
+                ranFallbackPump = true;
+                tableau.restore();
+                tableau.feasible = true;
+                tableau.bounded = true;
+                const rootSnap = takeSnapshot();
+                const hit = runFeasibilityPump(tableau, rootSnap, bestEvaluation, {
+                    maxRounds: 25,
+                    maxPivots: 1200,
+                    terminalTime: hasTimeout ? terminalTime : 1e99,
+                });
+                releaseSnapshot(rootSnap);
+                if (hit !== null && hit.evaluation < bestEvaluation) {
+                    installHeuristicHit(hit);
+                    if (cannotImprove(nodeEvaluation)) pruned = true;
+                }
+            } else if (wantRins) {
+                const hit = runRins(tableau, nodeSnap, incumbentValues!, bestEvaluation, {
+                    maxNodes: 30,
+                    maxPivots: 450,
+                    terminalTime: hasTimeout ? terminalTime : 1e99,
+                });
+                if (hit !== null && hit.evaluation < bestEvaluation) {
+                    installHeuristicHit(hit);
+                    if (cannotImprove(nodeEvaluation)) pruned = true;
+                }
+            }
+
+            tableau.loadSnapshot(nodeSnap);
+            releaseSnapshot(nodeSnap);
+            tableau.feasible = true;
+            tableau.bounded = true;
+            tableau.evaluation = nodeEvaluation;
+            tableau.pivotCount = savedPivotCount;
+            return pruned;
+        };
+
         let rootExpandStartTime = 0;
         while (
             (diveBranch !== null || !branches.isEmpty() || recentSiblings.length > 0) &&
@@ -848,11 +1068,27 @@ export function createBranchAndCutService(): BranchAndCutService {
                     parallelCtx.workerStopped = true;
                     break;
                 }
-                if ((iterations & 15) === 0) {
+                if ((iterations & 3) === 0) {
                     syncSharedBest();
                 }
                 if (nodesSinceSplit >= 8 && liveOpen > 0) {
                     donateOpenNodes();
+                }
+                // Cooperative feasibility slicing: on zero/flat-objective MIPs (where
+                // every node shares bound 0 and any feasible solution proves optimality),
+                // yield after 300 nodes if other unexplored frontier subtrees are waiting
+                // so workers sweep the whole frontier instead of stalling in one empty subtree.
+                if (
+                    bestEvaluation === Infinity &&
+                    Math.abs(tableau.bestPossibleEval) < 1e-9 &&
+                    iterations >= 300 &&
+                    iterations % 300 === 0 &&
+                    liveOpen > 0 &&
+                    parallelCtx?.getQueuedWork &&
+                    parallelCtx.getQueuedWork() > 0
+                ) {
+                    yieldAllOpenNodes();
+                    break;
                 }
             } else if (
                 isRootParallel &&
@@ -989,7 +1225,13 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (tableau.feasible === false) {
                 continue;
             }
-            if (iterations === 1 && !isWorkerParallel && strongBranching && hasObjective) {
+            if (
+                iterations === 1 &&
+                !isWorkerParallel &&
+                strongBranching &&
+                hasObjective &&
+                !tableau.isIntegral()
+            ) {
                 addRootCuts();
                 // addRootCuts re-solves, so re-read feasibility (TS narrowed it).
                 if ((tableau.feasible as boolean) === false) continue;
@@ -1056,18 +1298,8 @@ export function createBranchAndCutService(): BranchAndCutService {
                 if (isWorkerParallel && parallelCtx?.onIncumbent) {
                     parallelCtx.onIncumbent(bestEvaluation, bestSnapshot);
                 }
-                if (guidedDive) {
-                    const integerVariables = tableau.model.integerVariables;
-                    if (
-                        incumbentValues === null ||
-                        incumbentValues.length <= tableau.lastElementIndex
-                    ) {
-                        incumbentValues = new Float64Array(tableau.lastElementIndex + 1);
-                    }
-                    for (let i = 0; i < integerVariables.length; i++) {
-                        const index = integerVariables[i].index;
-                        incumbentValues[index] = Math.round(actualValue(tableau, index));
-                    }
+                if (guidedDive || strongBranching) {
+                    recordIncumbentValues();
                 }
                 for (let oCopy = 0; oCopy < nOptionalObjectives; oCopy += 1) {
                     bestOptionalObjectivesEvaluations[oCopy] =
@@ -1088,6 +1320,11 @@ export function createBranchAndCutService(): BranchAndCutService {
             } else {
                 if (iterations === 1 && !isWorkerParallel) {
                     tableau.save();
+                    if (runRootDive(evaluation)) {
+                        continue;
+                    }
+                } else if (runTreeHeuristics(evaluation)) {
+                    continue;
                 }
 
                 if (strongBranching && bestEvaluation < Infinity) {
@@ -1169,7 +1406,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 // Guided diving: with an incumbent, dive toward its value of the
                 // branching variable; otherwise toward the nearer integer.
                 const diveUp =
-                    incumbentValues !== null && varIndex < incumbentValues.length
+                    guidedDive && incumbentValues !== null && varIndex < incumbentValues.length
                         ? incumbentValues[varIndex] > varValue
                         : varValue - Math.floor(varValue) >= 0.5;
                 if (diveUp) {

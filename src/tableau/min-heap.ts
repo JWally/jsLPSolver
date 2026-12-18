@@ -39,15 +39,21 @@ export class BranchMinHeap {
     /** Current number of entries in the pool. */
     private poolSize: number;
 
+    /** Whether to break evaluation ties by shallower depth + FIFO (for parallel coordinator queues). */
+    private readonly preferShallow: boolean;
+
     /**
      * @param initialCapacity - Pre-allocated array size (grows automatically if exceeded).
+     * @param preferShallow - When true, break exact evaluation ties by shallower `cuts.length`
+     *   and FIFO order so parallel workers dispatch broad, unexplored frontier subtrees first.
      */
-    constructor(initialCapacity = 64) {
+    constructor(initialCapacity = 64, preferShallow = false) {
         this.heap = new Array(initialCapacity);
         this.size = 0;
         this.seqCounter = 0;
         this.pool = new Array(64);
         this.poolSize = 0;
+        this.preferShallow = preferShallow;
     }
 
     /** Allocate a HeapEntry, reusing from the pool if available. */
@@ -91,6 +97,12 @@ export class BranchMinHeap {
     private isBefore(a: HeapEntry, b: HeapEntry): boolean {
         if (a.branch.relaxedEvaluation !== b.branch.relaxedEvaluation) {
             return a.branch.relaxedEvaluation < b.branch.relaxedEvaluation;
+        }
+        if (this.preferShallow) {
+            const da = a.branch.cuts.length;
+            const db = b.branch.cuts.length;
+            if (da !== db) return da < db;
+            return a.seq < b.seq;
         }
         // LIFO tie-breaking: higher seq (more recent) comes first
         return a.seq > b.seq;

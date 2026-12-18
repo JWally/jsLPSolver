@@ -19,8 +19,15 @@ import ReformatLP from "./external/lpsolve/reformat";
 import { createBranchAndCutService } from "./tableau/branch-and-cut";
 import { createEnhancedBranchAndCutService } from "./tableau/enhanced-branch-and-cut";
 import { createIncrementalBranchAndCutService } from "./tableau/incremental-branch-and-cut";
-import { isSparseEligible, shouldUseSparseAuto } from "./sparse/csc";
+import {
+    isSparseEligible,
+    isSparseMipEligible,
+    shouldUseSparseAuto,
+    shouldUseSparseMipAuto,
+} from "./sparse/csc";
 import { solveSparseModel } from "./sparse/revised-simplex";
+import { solveSparseMip } from "./sparse/sparse-mip";
+import { solveSparseMipParallel } from "./sparse/sparse-parallel";
 import { solveParallel } from "./parallel/parallel-solve";
 import type { Model as ModelDefinition, ParallelSolveOptions, SolveResult } from "./types/solver";
 
@@ -143,7 +150,7 @@ class Solver {
             return this.solveWithExternalSolver(model as ModelDefinition);
         }
 
-        // Route eligible pure JSON LPs to the sparse revised dual simplex engine
+        // Route eligible JSON LPs and large sparse MIPs to the sparse LU engine
         if (!(model instanceof Model) && !full) {
             const jsonModel = model as ModelDefinition;
             const engine = jsonModel.options?.engine ?? "auto";
@@ -155,6 +162,16 @@ class Solver {
                 if (sparseResult !== null) {
                     this.lastSolvedModel = null;
                     return sparseResult;
+                }
+            }
+            if (
+                (engine === "sparse" && isSparseMipEligible(jsonModel)) ||
+                (engine === "auto" && shouldUseSparseMipAuto(jsonModel))
+            ) {
+                const sparseMip = solveSparseMip(jsonModel, precision);
+                if (sparseMip !== null) {
+                    this.lastSolvedModel = null;
+                    return sparseMip.result;
                 }
             }
         }
@@ -269,6 +286,21 @@ class Solver {
         ) {
             const syncModel = this.applyAsyncOverrides(modelDef, options);
             return this.Solve(syncModel, options?.precision, options?.full, false);
+        }
+
+        // Route large sparse MIPs (or explicit engine: "sparse") to Parallel Sparse B&C
+        if (!options?.full) {
+            const engine = modelDef.options?.engine ?? "auto";
+            if (
+                (engine === "sparse" && isSparseMipEligible(modelDef)) ||
+                (engine === "auto" && shouldUseSparseMipAuto(modelDef))
+            ) {
+                const sparseAsync = await solveSparseMipParallel(modelDef, options);
+                if (sparseAsync !== null) {
+                    this.lastSolvedModel = null;
+                    return sparseAsync;
+                }
+            }
         }
 
         const { model: modelInstance, solution } = await solveParallel(modelDef, options);
