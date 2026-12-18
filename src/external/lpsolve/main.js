@@ -35,9 +35,15 @@ function clean_data(data) {
     // Clean Up
     // And Reformatting...
     //
-    data = data.replace("\\r\\n", "\r\n");
+    // lp_solve escapes line breaks in some outputs; unescape them first.
+    data = data.replace(/\\r\\n/g, "\r\n");
 
-    data = data.split("\r\n");
+    // Normalize CRLF to LF so parsing behaves identically everywhere.
+    // lp_solve emits bare LF on Linux/macOS, and splitting on "\r\n" alone
+    // collapsed the entire output into a single unparsable line there.
+    data = data.replace(/\r\n/g, "\n");
+
+    data = data.split("\n");
     data = data
         .filter(function (x) {
             var rx;
@@ -68,6 +74,10 @@ function clean_data(data) {
 
     return data;
 }
+
+// Exported for testing: lp_solve output parsing is line-ending sensitive and
+// is otherwise only reachable by spawning the real binary.
+exports.clean_data = clean_data;
 
 /**
  * Solve a model using the lp_solve CLI binary.

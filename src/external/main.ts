@@ -18,6 +18,8 @@ import type { Model as ModelDefinition } from "../types/solver";
 export interface ExternalSolverModule {
     /** Convert a JSON model to the external solver's input format. */
     reformat?: (model: ModelDefinition) => unknown;
+    /** Parse the external solver's raw stdout into a variable-name/value map. */
+    clean_data?: (data: string) => Record<string, string>;
     /** Solve the model using the external solver process. */
     solve: (model: ModelDefinition) => Promise<unknown>;
 }
