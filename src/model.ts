@@ -16,7 +16,7 @@ import { Constraint, Equality, IntegerVariable, Variable } from "./expressions";
 import type { Priority } from "./expressions";
 import type { BranchAndCutService } from "./tableau/branch-and-cut";
 import type { ConstraintBound, Model as JsonModel } from "./types/solver";
-import { findImpliedIntegers, findIntegralContinuous, integerIds } from "./implied-integers";
+import { analyzeContinuousIntegrality, integerIds } from "./implied-integers";
 import type { TableauSolution, TableauSolutionSet } from "./tableau";
 import { presolve, type PresolveResult } from "./tableau/presolve";
 
@@ -533,13 +533,11 @@ class Model {
         const binaryVarIds = jsonModel.binaries || {};
         // On the column-bounds path, continuous variables bounded only by
         // integer rows are treated as integer (see implied-integers.ts).
-        const impliedIntegers = this.binariesAsColumnBounds
-            ? findImpliedIntegers(jsonModel)
-            : new Set<string>();
+        const { impliedIntegers, integralContinuous } = this.binariesAsColumnBounds
+            ? analyzeContinuousIntegrality(jsonModel)
+            : { impliedIntegers: new Set<string>(), integralContinuous: new Set<string>() };
         this.impliedIntegers = impliedIntegers;
-        this.integralContinuous = this.binariesAsColumnBounds
-            ? findIntegralContinuous(jsonModel)
-            : new Set<string>();
+        this.integralContinuous = integralContinuous;
         const unrestrictedVarIds = jsonModel.unrestricted || {};
 
         // Instantiating variables and constraint terms

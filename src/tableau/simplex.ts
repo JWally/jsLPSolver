@@ -291,12 +291,32 @@ function phase1Fast(this: Tableau, robustFallback: boolean): number {
     let savedBounds: BoundState | null = null;
     const iterationLimit = robustFallback ? this.dualIterationLimit : 0;
 
+    // Contiguous L1-resident RHS mirror inside WASM memory: only pays off when
+    // the matrix overflows L2 cache (>= 512 KB), where striding column 0 causes
+    // DRAM cache misses on every leaving-row scan.
+    const kernel = rhsColumn === 0 && matrix.length >= 65536 ? kernelOf(matrix) : undefined;
+    const rhsMirror =
+        kernel !== undefined &&
+        width <= kernel.pivotRow.length &&
+        this.height <= kernel.rhsMirror.length
+            ? kernel.rhsMirror
+            : null;
+    if (rhsMirror !== null) {
+        for (let r = 0; r <= lastRow; r++) {
+            rhsMirror[r] = matrix[r * width];
+        }
+        activeRhsMirror = rhsMirror;
+        activeRhsMirrorOut = kernel!.rhsMirrorByte;
+    }
+
     while (true) {
         if (iterationLimit > 0 && iterations >= iterationLimit) {
             // Caller only needs a bound (strong branching): from a
             // dual-feasible start the current objective is a valid one.
             this.feasible = true;
             this.iterationLimited = true;
+            activeRhsMirror = null;
+            activeRhsMirrorOut = -1;
             return iterations;
         }
         // Find leaving row (most negative RHS among restricted basic vars).
@@ -309,34 +329,61 @@ function phase1Fast(this: Tableau, robustFallback: boolean): number {
         let leavesAboveRange = false;
         const rowRanges = this.boundRange;
         const nRowRanges = rowRanges.length;
-        for (let r = 1; r <= lastRow; r++) {
-            const basicIndex = varIndexByRow[r];
-            if (hasUnrestricted && unrestrictedVars[basicIndex] === true) continue;
-            const value = matrix[r * width + rhsColumn];
-            if (value < rhsValue) {
-                rhsValue = value;
-                leavingRowIndex = r;
-                leavesAboveRange = false;
-            }
-            if (hasBounds) {
-                // A basic variable above its range is as infeasible as one below zero.
-                const range = basicIndex < nRowRanges ? rowRanges[basicIndex] : Infinity;
-                const excess = range - value;
-                if (excess < rhsValue) {
-                    rhsValue = excess;
+        if (rhsMirror !== null) {
+            for (let r = 1; r <= lastRow; r++) {
+                const basicIndex = varIndexByRow[r];
+                if (hasUnrestricted && unrestrictedVars[basicIndex] === true) continue;
+                const value = rhsMirror[r];
+                if (value < rhsValue) {
+                    rhsValue = value;
                     leavingRowIndex = r;
-                    leavesAboveRange = true;
+                    leavesAboveRange = false;
+                }
+                if (hasBounds) {
+                    const range = basicIndex < nRowRanges ? rowRanges[basicIndex] : Infinity;
+                    const excess = range - value;
+                    if (excess < rhsValue) {
+                        rhsValue = excess;
+                        leavingRowIndex = r;
+                        leavesAboveRange = true;
+                    }
+                }
+            }
+        } else {
+            for (let r = 1; r <= lastRow; r++) {
+                const basicIndex = varIndexByRow[r];
+                if (hasUnrestricted && unrestrictedVars[basicIndex] === true) continue;
+                const value = matrix[r * width + rhsColumn];
+                if (value < rhsValue) {
+                    rhsValue = value;
+                    leavingRowIndex = r;
+                    leavesAboveRange = false;
+                }
+                if (hasBounds) {
+                    // A basic variable above its range is as infeasible as one below zero.
+                    const range = basicIndex < nRowRanges ? rowRanges[basicIndex] : Infinity;
+                    const excess = range - value;
+                    if (excess < rhsValue) {
+                        rhsValue = excess;
+                        leavingRowIndex = r;
+                        leavesAboveRange = true;
+                    }
                 }
             }
         }
 
         if (leavingRowIndex === 0) {
             this.feasible = true;
+            activeRhsMirror = null;
+            activeRhsMirrorOut = -1;
             return iterations;
         }
         if (leavesAboveRange) {
             // Complement the basic variable: the excess becomes a negative rhs.
             flipRowToUpper(this, leavingRowIndex);
+            if (rhsMirror !== null) {
+                rhsMirror[leavingRowIndex] = matrix[leavingRowIndex * width];
+            }
         }
 
         // Detect non-convergence and apply anti-cycling: stalled while the
@@ -369,6 +416,8 @@ function phase1Fast(this: Tableau, robustFallback: boolean): number {
                 savedBounds = captureBounds(this);
             }
             if (giveUp) {
+                activeRhsMirror = null;
+                activeRhsMirrorOut = -1;
                 if (!robustFallback) {
                     return -1;
                 }
@@ -540,6 +589,8 @@ function phase1Fast(this: Tableau, robustFallback: boolean): number {
         }
 
         if (enteringColumn === 0) {
+            activeRhsMirror = null;
+            activeRhsMirrorOut = -1;
             // The row looks unfixable, but entries within precision of zero
             // were ignored. Confirm with the primal phase 1 before declaring
             // the problem infeasible.
@@ -560,6 +611,8 @@ function phase1Fast(this: Tableau, robustFallback: boolean): number {
                 this.model.messages.push("Length :" + cycleData[1]);
 
                 this.feasible = false;
+                activeRhsMirror = null;
+                activeRhsMirrorOut = -1;
                 return iterations;
             }
         }
@@ -914,6 +967,13 @@ export function phase2(this: Tableau): number {
     const unrestrictedVars = this.unrestrictedVars;
     const varIndexByCol = this.varIndexByCol;
     const varIndexByRow = this.varIndexByRow;
+    let hasUnrestricted = false;
+    for (const key in unrestrictedVars) {
+        if (unrestrictedVars[key] === true) {
+            hasUnrestricted = true;
+            break;
+        }
+    }
 
     // Note: costRowIndex is always 0, so we access matrix[c] directly
 
@@ -1031,6 +1091,8 @@ export function phase2(this: Tableau): number {
             }
         } else if (devexWeights !== null) {
             let bestScore = 0;
+            const ranges = this.boundRange;
+            const nRanges = hasBounds ? ranges.length : 0;
             for (let c = 1; c <= lastColumn; c++) {
                 reducedCost = matrix[c];
                 let magnitude: number;
@@ -1038,6 +1100,7 @@ export function phase2(this: Tableau): number {
                 if (reducedCost > precision) {
                     magnitude = reducedCost;
                 } else if (
+                    hasUnrestricted &&
                     reducedCost < negPrecision &&
                     unrestrictedVars[varIndexByCol[c]] === true
                 ) {
@@ -1046,7 +1109,10 @@ export function phase2(this: Tableau): number {
                 } else {
                     continue;
                 }
-                if (hasBounds && rangeOf(this, varIndexByCol[c]) <= precision) continue;
+                if (hasBounds) {
+                    const v = varIndexByCol[c];
+                    if (v < nRanges && ranges[v] <= precision) continue;
+                }
                 const score = (magnitude * magnitude) / devexWeights[c];
                 if (score > bestScore) {
                     bestScore = score;
@@ -1204,68 +1270,72 @@ export function phase2(this: Tableau): number {
         let leavingToUpper = false;
         let minQuotient = Infinity;
         let maxStep = Infinity;
+        const rowRanges = this.boundRange;
+        const nRowRanges = hasBounds ? rowRanges.length : 0;
+        if (lastRow >= p2RatioRows.length) {
+            const cap = (lastRow + 1) * 2;
+            p2RatioRows = new Int32Array(cap);
+            p2RatioPivots = new Float64Array(cap);
+            p2RatioDists = new Float64Array(cap);
+            p2RatioUpper = new Uint8Array(cap);
+        }
+        let nBlockers = 0;
         for (let r = 1; r <= lastRow; r++) {
             const rowVar = varIndexByRow[r];
-            if (unrestrictedVars[rowVar] === true) continue;
+            if (hasUnrestricted && unrestrictedVars[rowVar] === true) continue;
             const rowOffset = r * width;
             const colValue = matrix[rowOffset + enteringColumn];
             const a = isReducedCostNegative ? -colValue : colValue;
-            let step: number;
-            // Distances are clamped at zero: a row already slightly past its
-            // bound (beyond FEAS_TOL) would otherwise make the step negative,
-            // leave no row eligible in pass 2, and fake an unbounded ray.
+            let distance: number;
+            let pivotSize: number;
+            let toUpper = 0;
             if (a > HARRIS_PIVOT_TOL) {
-                step = (Math.max(matrix[rowOffset + rhsColumn], 0) + HARRIS_FEAS_TOL) / a;
+                distance = matrix[rowOffset + rhsColumn];
+                pivotSize = a;
             } else if (hasBounds && a < -HARRIS_PIVOT_TOL) {
-                const range = rangeOf(this, rowVar);
+                const range = rowVar < nRowRanges ? rowRanges[rowVar] : Infinity;
                 if (range === Infinity) continue;
-                step = (Math.max(range - matrix[rowOffset + rhsColumn], 0) + HARRIS_FEAS_TOL) / -a;
+                distance = range - matrix[rowOffset + rhsColumn];
+                pivotSize = -a;
+                toUpper = 1;
             } else {
                 continue;
             }
+            const clamped = distance > 0 ? distance : 0;
+            const step = (clamped + HARRIS_FEAS_TOL) / pivotSize;
             if (step < maxStep) maxStep = step;
+            p2RatioRows[nBlockers] = r;
+            p2RatioPivots[nBlockers] = pivotSize;
+            p2RatioDists[nBlockers] = clamped;
+            p2RatioUpper[nBlockers] = toUpper;
+            nBlockers++;
         }
         if (maxStep !== Infinity) {
-            // Pass 2. In Bland mode anti-cycling needs Bland's rule on the
-            // leaving side too (exact minimum ratio, smallest basic index);
-            // Harris's largest-pivot choice can cycle on degenerate vertices.
             let bestPivot = 0;
-            for (let r = 1; r <= lastRow; r++) {
-                const rowVar = varIndexByRow[r];
-                if (unrestrictedVars[rowVar] === true) continue;
-                const rowOffset = r * width;
-                const colValue = matrix[rowOffset + enteringColumn];
-                const a = isReducedCostNegative ? -colValue : colValue;
-                let distance: number;
-                let pivotSize: number;
-                let toUpper = false;
-                if (a > HARRIS_PIVOT_TOL) {
-                    distance = matrix[rowOffset + rhsColumn];
-                    pivotSize = a;
-                } else if (hasBounds && a < -HARRIS_PIVOT_TOL) {
-                    const range = rangeOf(this, rowVar);
-                    if (range === Infinity) continue;
-                    distance = range - matrix[rowOffset + rhsColumn];
-                    pivotSize = -a;
-                    toUpper = true;
-                } else {
-                    continue;
-                }
-                const ratio = (distance > 0 ? distance : 0) / pivotSize;
-                if (useBland) {
+            if (useBland) {
+                for (let i = 0; i < nBlockers; i++) {
+                    const r = p2RatioRows[i];
+                    const ratio = p2RatioDists[i] / p2RatioPivots[i];
                     if (
                         ratio < minQuotient ||
-                        (ratio === minQuotient && rowVar < varIndexByRow[leavingRow])
+                        (ratio === minQuotient && varIndexByRow[r] < varIndexByRow[leavingRow])
                     ) {
                         minQuotient = ratio;
                         leavingRow = r;
-                        leavingToUpper = toUpper;
+                        leavingToUpper = p2RatioUpper[i] === 1;
                     }
-                } else if (ratio <= maxStep && pivotSize > bestPivot) {
-                    bestPivot = pivotSize;
-                    leavingRow = r;
-                    minQuotient = ratio;
-                    leavingToUpper = toUpper;
+                }
+            } else {
+                for (let i = 0; i < nBlockers; i++) {
+                    const pivotSize = p2RatioPivots[i];
+                    if (pivotSize <= bestPivot) continue;
+                    const ratio = p2RatioDists[i] / pivotSize;
+                    if (ratio <= maxStep) {
+                        bestPivot = pivotSize;
+                        leavingRow = p2RatioRows[i];
+                        minQuotient = ratio;
+                        leavingToUpper = p2RatioUpper[i] === 1;
+                    }
                 }
             }
         }
@@ -1319,19 +1389,16 @@ export function phase2(this: Tableau): number {
             const pivotRowOffset = leavingRow * width;
             const pivotElement = matrix[pivotRowOffset + enteringColumn];
             const enteringWeight = devexWeights[enteringColumn];
+            const invPivSq = enteringWeight / (pivotElement * pivotElement);
             let largest = 0;
             for (let c = 1; c <= lastColumn; c++) {
                 const a = matrix[pivotRowOffset + c];
                 if (a === 0 || c === enteringColumn) continue;
-                const ratio = a / pivotElement;
-                const candidate = ratio * ratio * enteringWeight;
+                const candidate = a * a * invPivSq;
                 if (candidate > devexWeights[c]) devexWeights[c] = candidate;
                 if (devexWeights[c] > largest) largest = devexWeights[c];
             }
-            devexWeights[enteringColumn] = Math.max(
-                enteringWeight / (pivotElement * pivotElement),
-                1
-            );
+            devexWeights[enteringColumn] = invPivSq > 1 ? invPivSq : 1;
             // Weights only grow; restart the reference framework when they
             // drift far from 1 so the approximation stays meaningful.
             if (largest > DEVEX_RESET) devexWeights.fill(1);
@@ -1361,6 +1428,10 @@ const HARRIS_FEAS_TOL = 1e-7;
 /** Phase 1: basic variables this close to their bounds count as feasible. */
 const PRIMAL_FEAS_TOL = HARRIS_FEAS_TOL;
 
+// Active contiguous RHS mirror inside WASM memory during phase1Fast.
+let activeRhsMirror: Float64Array | null = null;
+let activeRhsMirrorOut = -1;
+
 // Pre-allocated typed arrays for pivot optimization (better cache locality)
 let nonZeroColumns = new Int32Array(1024);
 let pivotRowCache = new Float64Array(1024);
@@ -1369,6 +1440,11 @@ let pivotRowDense = new Float64Array(1024);
 let ratioColumns = new Int32Array(1024);
 let ratioPivots = new Float64Array(1024);
 let ratioSlacks = new Float64Array(1024);
+// Primal Harris ratio test candidates (phase 2).
+let p2RatioRows = new Int32Array(1024);
+let p2RatioPivots = new Float64Array(1024);
+let p2RatioDists = new Float64Array(1024);
+let p2RatioUpper = new Uint8Array(1024);
 /**
  * Pivot rows more than 80% non-zero take the dense update. Measured on MIPLIB:
  * dense wins on mas76/stein45 (-15 to -20%), the indexed update on blend2,
@@ -1376,11 +1452,12 @@ let ratioSlacks = new Float64Array(1024);
  */
 const DENSE_ROW_RATIO = 1.25;
 /**
- * With the WebAssembly kernel the dense update pays off for pivot rows more
- * than 1/8 non-zero (measured flat from 1/2 down to always; the floor is
- * there for huge, very sparse rows).
+ * With the WebAssembly kernel:
+ * - ultra-sparse pivot rows (kept * KERNEL_SPARSE_RATIO <= width) use WASM indexed-sparse update
+ * - semi-sparse rows (non-zero 64-byte blocks < 85% of row) use WASM block-sparse SIMD update
+ * - dense rows use straight-line 4x-unrolled WASM SIMD update
  */
-const KERNEL_ROW_RATIO = 8;
+const KERNEL_SPARSE_RATIO = 8;
 
 /**
  * Perform a single simplex pivot operation.
@@ -1423,17 +1500,24 @@ export function pivot(this: Tableau, pivotRowIndex: number, pivotColumnIndex: nu
     this.colByVarIndex[leavingBasicIndex] = pivotColumnIndex;
 
     // A matrix in WebAssembly memory gets the SIMD kernel: it normalizes the
-    // pivot row and then updates every other row in one call, which wins
-    // down to much sparser pivot rows than the JS update.
+    // pivot row and dispatches to sparse, block-sparse, or dense WASM update.
     const kernel = kernelOf(matrix);
     let nNonZeroColumns = 0;
     if (kernel !== undefined && width <= kernel.pivotRow.length) {
-        const kept = kernel.normalize(pivotRowOffset * 8, width, quotient, kernel.pivotRowOffset);
+        const kept = kernel.normalize(
+            pivotRowOffset * 8,
+            width,
+            quotient,
+            kernel.pivotRowOffset,
+            kernel.blockOffsetsByte,
+            kernel.blockCountByte
+        );
         matrix[pivotRowOffset + pivotColumnIndex] = invQuotient;
-        const useKernel = kept * KERNEL_ROW_RATIO > width;
+        if (activeRhsMirror !== null) {
+            activeRhsMirror[pivotRowIndex] = matrix[pivotRowOffset];
+        }
         const hasOptionalObjectives = this.optionalObjectives.length > 0;
-        if (!useKernel || hasOptionalObjectives) {
-            // The JS update and the optional objectives need the index list.
+        if (hasOptionalObjectives) {
             const kernelRow = kernel.pivotRow;
             for (let c = 0; c < width; c++) {
                 const value = kernelRow[c];
@@ -1444,20 +1528,55 @@ export function pivot(this: Tableau, pivotRowIndex: number, pivotColumnIndex: nu
                 }
             }
         }
-        if (useKernel) {
-            kernel.update(
+        const rhsOut = activeRhsMirrorOut;
+        if (kept * KERNEL_SPARSE_RATIO <= width) {
+            const nSparse = kernel.collectSparse(
                 kernel.pivotRowOffset,
+                width,
+                kernel.sparseIdxByte,
+                kernel.sparseValByte
+            );
+            kernel.updateSparse(
+                kernel.sparseIdxByte,
+                kernel.sparseValByte,
+                nSparse,
                 width,
                 height,
                 pivotRowIndex,
                 pivotColumnIndex,
-                quotient
+                quotient,
+                rhsOut
             );
-            if (hasOptionalObjectives) {
-                updateOptionalObjectives(this, pivotColumnIndex, nNonZeroColumns, invQuotient);
+        } else {
+            const nBlocks = kernel.blockCount[0];
+            if (nBlocks * 8 < width * 0.7 && height * width >= 65536) {
+                kernel.updateBlocks(
+                    kernel.pivotRowOffset,
+                    kernel.blockOffsetsByte,
+                    nBlocks,
+                    width,
+                    height,
+                    pivotRowIndex,
+                    pivotColumnIndex,
+                    quotient,
+                    rhsOut
+                );
+            } else {
+                kernel.update(
+                    kernel.pivotRowOffset,
+                    width,
+                    height,
+                    pivotRowIndex,
+                    pivotColumnIndex,
+                    quotient,
+                    rhsOut
+                );
             }
-            return;
         }
+        if (hasOptionalObjectives) {
+            updateOptionalObjectives(this, pivotColumnIndex, nNonZeroColumns, invQuotient);
+        }
+        return;
     } else {
         // Normalize pivot row, track non-zero columns, and cache values for locality
         for (let c = 0; c < width; c++) {

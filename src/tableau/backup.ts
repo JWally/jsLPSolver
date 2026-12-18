@@ -51,7 +51,7 @@ export function copy(this: Tableau): Tableau {
     copy.objectivesByPriority = { ...this.objectivesByPriority };
     copy.optionalObjectivePerPriority = { ...this.optionalObjectivePerPriority };
 
-    // Fast Float64Array copy using constructor
+    // Fast Float64Array copy
     copy.matrix = allocMatrix(this.matrix.length, this.width);
     copy.matrix.set(this.matrix);
 
@@ -65,7 +65,8 @@ export function copy(this: Tableau): Tableau {
  * Used before branch-and-cut to establish a root state that branches can revert to.
  */
 export function save(this: Tableau): void {
-    this.savedState = this.copy();
+    const saved = this.copy();
+    this.savedState = saved;
 }
 
 /**
@@ -160,6 +161,9 @@ export function snapshot(this: Tableau, reuse: NodeSnapshot | null = null): Node
     let matrix: Float64Array;
     if (reuse !== null && reuse.matrix.length === cells) {
         matrix = reuse.matrix;
+        matrix.set(this.matrix.subarray(0, cells));
+    } else if (reuse !== null && reuse.matrix.buffer.byteLength >= cells * 8) {
+        matrix = new Float64Array(reuse.matrix.buffer, 0, cells);
         matrix.set(this.matrix.subarray(0, cells));
     } else {
         matrix = this.matrix.slice(0, cells);

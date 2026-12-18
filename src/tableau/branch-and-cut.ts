@@ -343,14 +343,21 @@ export function createBranchAndCutService(): BranchAndCutService {
             return tableau.feasible ? tableau.evaluation - nodeEvaluation : Infinity;
         };
 
-        // Children strong branching proved infeasible for the chosen variable.
+        // Children strong branching proved infeasible or bound-pruned for the chosen variable.
         let chosenDownInfeasible = false;
         let chosenUpInfeasible = false;
+        // Reuse the snapshot taken for strong branching as the sibling's parentSnapshot
+        // instead of discarding it and copying the entire matrix again immediately after.
+        let recycledNodeSnapshot: NodeSnapshot | null = null;
         const selectBranchVariable = (
             nodeEvaluation: number
         ): { varIndex: number; value: number } | null => {
             chosenDownInfeasible = false;
             chosenUpInfeasible = false;
+            if (recycledNodeSnapshot !== null) {
+                releaseSnapshot(recycledNodeSnapshot);
+                recycledNodeSnapshot = null;
+            }
             if (!strongBranching || !hasObjective) {
                 const variable = tableau.getMostFractionalVar();
                 return { varIndex: variable.index as number, value: variable.value as number };
@@ -409,15 +416,61 @@ export function createBranchAndCutService(): BranchAndCutService {
                     const value = candidateValue[i];
                     const f = candidateFraction[i];
                     tried++;
-                    const downGain = strongBranchGain(
+                    let downGain = strongBranchGain(
                         createCut("max", varIndex, Math.floor(value)),
                         nodeEvaluation
                     );
+                    if (
+                        !tableau.iterationLimited &&
+                        tableau.feasible &&
+                        tableau.evaluation < bestEvaluation &&
+                        tableau.isIntegral()
+                    ) {
+                        const prevBest = bestSnapshot;
+                        bestSnapshot = takeSnapshot();
+                        if (prevBest !== null) releaseSnapshot(prevBest);
+                        bestEvaluation = tableau.evaluation;
+                        tableau.__isIntegral = true;
+                        if (cannotImprove(nodeEvaluation)) {
+                            releaseSnapshot(nodeSnapshot);
+                            return null;
+                        }
+                    }
+                    if (
+                        bestEvaluation < Infinity &&
+                        tableau.feasible &&
+                        cannotImprove(tableau.evaluation)
+                    ) {
+                        downGain = Infinity;
+                    }
                     tableau.loadSnapshot(nodeSnapshot);
-                    const upGain = strongBranchGain(
+                    let upGain = strongBranchGain(
                         createCut("min", varIndex, Math.ceil(value)),
                         nodeEvaluation
                     );
+                    if (
+                        !tableau.iterationLimited &&
+                        tableau.feasible &&
+                        tableau.evaluation < bestEvaluation &&
+                        tableau.isIntegral()
+                    ) {
+                        const prevBest = bestSnapshot;
+                        bestSnapshot = takeSnapshot();
+                        if (prevBest !== null) releaseSnapshot(prevBest);
+                        bestEvaluation = tableau.evaluation;
+                        tableau.__isIntegral = true;
+                        if (cannotImprove(nodeEvaluation)) {
+                            releaseSnapshot(nodeSnapshot);
+                            return null;
+                        }
+                    }
+                    if (
+                        bestEvaluation < Infinity &&
+                        tableau.feasible &&
+                        cannotImprove(tableau.evaluation)
+                    ) {
+                        upGain = Infinity;
+                    }
                     tableau.loadSnapshot(nodeSnapshot);
                     pseudocosts.record(varIndex, false, f, downGain);
                     pseudocosts.record(varIndex, true, 1 - f, upGain);
@@ -436,7 +489,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                         sinceImprovement++;
                     }
                 }
-                releaseSnapshot(nodeSnapshot);
+                recycledNodeSnapshot = nodeSnapshot;
                 tableau.feasible = true;
                 tableau.evaluation = nodeEvaluation;
             } else {
@@ -740,7 +793,9 @@ export function createBranchAndCutService(): BranchAndCutService {
                 bestBranch = activeBranch;
                 // Keep the incumbent's tableau: re-solving its cuts from the
                 // root can stop at another optimal vertex that is not integral.
-                bestSnapshot = tableau.snapshot();
+                const prevBest = bestSnapshot;
+                bestSnapshot = takeSnapshot();
+                if (prevBest !== null) releaseSnapshot(prevBest);
                 bestEvaluation = evaluation;
                 if (guidedDive) {
                     const integerVariables = tableau.model.integerVariables;
@@ -822,6 +877,10 @@ export function createBranchAndCutService(): BranchAndCutService {
                 // Dive toward the nearer integer; queue the sibling.
                 let sibling: Branch;
                 if (chosenDownInfeasible || chosenUpInfeasible) {
+                    if (recycledNodeSnapshot !== null) {
+                        releaseSnapshot(recycledNodeSnapshot);
+                        recycledNodeSnapshot = null;
+                    }
                     // Strong branching already proved the other child
                     // infeasible: create only the feasible one.
                     diveBranch = chosenDownInfeasible ? branchHigh : branchLow;
@@ -848,9 +907,14 @@ export function createBranchAndCutService(): BranchAndCutService {
                     snapshotBytes < SNAPSHOT_BUDGET_BYTES &&
                     shouldSnapshot(sibling.cuts.length)
                 ) {
-                    const parentSnapshot = takeSnapshot();
+                    const parentSnapshot =
+                        recycledNodeSnapshot !== null ? recycledNodeSnapshot : takeSnapshot();
+                    recycledNodeSnapshot = null;
                     snapshotBytes += parentSnapshot.matrix.byteLength;
                     sibling.parentSnapshot = parentSnapshot;
+                } else if (recycledNodeSnapshot !== null) {
+                    releaseSnapshot(recycledNodeSnapshot);
+                    recycledNodeSnapshot = null;
                 }
                 branches.push(sibling);
                 recentSiblings.push(sibling);
