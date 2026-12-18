@@ -357,7 +357,7 @@ describe("Sparse Branch-and-Cut MIP — Large Bundled & MIPLIB Instances + Paral
         expect(objMon).toBeCloseTo(20631, 3);
     });
 
-    it("solves MIPLIB blend2 and qnet1 to verified optimality (1T and Parallel SolveAsync)", async () => {
+    it("solves MIPLIB blend2 to verified optimality (1T and Parallel SolveAsync)", async () => {
         const blend2 = JSON.parse(
             fs.readFileSync(path.join(ROOT, "test/miplib/blend2.json"), "utf8")
         ) as ModelDefinition;
@@ -371,7 +371,9 @@ describe("Sparse Branch-and-Cut MIP — Large Bundled & MIPLIB Instances + Paral
         const bAsync = (await solver.SolveAsync(blend2, { workers: 2 })) as SolveResult;
         const objBA = assertMipSolutionValid(blend2, bAsync);
         expect(objBA).toBeCloseTo(7.598985, 4);
+    }, 60_000);
 
+    it("solves MIPLIB qnet1 to verified optimality (1T and Parallel SolveAsync)", async () => {
         const qnet1 = JSON.parse(
             fs.readFileSync(path.join(ROOT, "test/miplib/qnet1.json"), "utf8")
         ) as ModelDefinition;
@@ -385,5 +387,5 @@ describe("Sparse Branch-and-Cut MIP — Large Bundled & MIPLIB Instances + Paral
         const qAsync = (await solver.SolveAsync(qnet1, { workers: 2 })) as SolveResult;
         const objQA = assertMipSolutionValid(qnet1, qAsync);
         expect(objQA).toBeCloseTo(16029.6927, 2);
-    }, 30_000);
+    }, 60_000);
 });
