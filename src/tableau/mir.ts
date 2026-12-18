@@ -25,7 +25,7 @@
 import type Tableau from "./tableau";
 import { actualValue, lowerBoundOf, upperBoundOf } from "./bounds";
 import { appendCutTableauRow } from "./gomory";
-import { separateCoverCut } from "./cover";
+import { separateCoverCut, separateMixedCoverCut } from "./cover";
 
 /** A row sum_j coef[k] x_{index[k]} <= rhs over structural variables. */
 export interface SparseRow {
@@ -128,21 +128,90 @@ export interface Cut {
 }
 
 /**
- * Separate c-MIR cuts from the captured rows at the current LP optimum and
- * append up to `maxCuts` of the most efficacious ones to the tableau.
+ * Separate c-MIR and cover cuts from the captured rows at the current LP
+ * optimum and append up to `maxCuts` of the most efficacious ones.
  *
  * @returns The number of cuts added.
  */
-export function addMirCuts(tableau: Tableau, original: OriginalRows, maxCuts: number): number {
+export function addMirCuts(
+    tableau: Tableau,
+    original: OriginalRows,
+    maxCuts: number,
+    maxParallelism = MAX_PARALLELISM
+): number {
     if (maxCuts <= 0) return 0;
     const cuts = separateMirCuts(tableau, original);
+    return selectAndAddCuts(tableau, cuts, maxCuts, maxParallelism);
+}
+
+/**
+ * Pool of sparse original-space cuts reused across root separation rounds.
+ * Cuts aged out of the LP stay in the pool so they can be re-added cheaply if
+ * they become violated again at a later LP point.
+ */
+export class SparseCutPool {
+    private cuts: Cut[] = [];
+
+    /** Add newly separated cuts to the pool, skipping near-duplicates. */
+    addCuts(incoming: Cut[]): void {
+        for (let i = 0; i < incoming.length; i++) {
+            const c = incoming[i];
+            if (this.cuts.length >= 2000) break;
+            // Deduplicate against cuts with the same support size and cosine >= 0.999
+            let dup = false;
+            const size = c.alpha.size;
+            for (let j = this.cuts.length - 1; j >= 0 && j >= this.cuts.length - 64; j--) {
+                const other = this.cuts[j];
+                if (other.alpha.size === size && cosine(c.alpha, other.alpha) > 0.999) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup) this.cuts.push(c);
+        }
+    }
+
+    /** Return all pool cuts currently violated at the tableau's LP point. */
+    separateViolated(tableau: Tableau): Cut[] {
+        const violated: Cut[] = [];
+        for (let i = 0; i < this.cuts.length; i++) {
+            const cut = this.cuts[i];
+            let lhs = 0;
+            let normSq = 0;
+            for (const [v, a] of cut.alpha) {
+                const x = actualValue(tableau, v);
+                lhs += a * x;
+                const lb = lowerBoundOf(tableau, v);
+                const ub = upperBoundOf(tableau, v);
+                if (a > 0 && x <= lb + EPS) continue;
+                if (a < 0 && x >= ub - EPS) continue;
+                normSq += a * a;
+            }
+            const viol = lhs - cut.beta;
+            if (viol <= 1e-6 * Math.max(1, Math.abs(cut.beta)) || normSq === 0) continue;
+            const eff = viol / Math.sqrt(normSq);
+            if (eff >= MIN_EFFICACY) {
+                violated.push({ alpha: cut.alpha, beta: cut.beta, efficacy: eff });
+            }
+        }
+        return violated;
+    }
+}
+
+/** Sort candidate cuts by efficacy, filter by parallelism, and append to the tableau. */
+export function selectAndAddCuts(
+    tableau: Tableau,
+    cuts: Cut[],
+    maxCuts: number,
+    maxParallelism = MAX_PARALLELISM
+): number {
+    if (maxCuts <= 0 || cuts.length === 0) return 0;
     cuts.sort((p, q) => q.efficacy - p.efficacy);
-    // Skip cuts nearly parallel to one already taken (HiGHS uses cosine 0.1).
     const taken: Cut[] = [];
     let added = 0;
     for (let k = 0; k < cuts.length && added < maxCuts; k++) {
         const cut = cuts[k];
-        if (taken.some((other) => cosine(cut.alpha, other.alpha) > MAX_PARALLELISM)) continue;
+        if (taken.some((other) => cosine(cut.alpha, other.alpha) > maxParallelism)) continue;
         if (addLinearCut(tableau, cut.alpha, cut.beta)) {
             taken.push(cut);
             added++;
@@ -158,7 +227,6 @@ export function separateMirCuts(tableau: Tableau, original: OriginalRows): Cut[]
     const variableData = (v: number): VariableData => {
         let d = data.get(v);
         if (d === undefined) {
-            const variable = tableau.variablesPerIndex[v];
             const integer = isIntegerForCuts(tableau, v);
             let lb = lowerBoundOf(tableau, v);
             let ub = upperBoundOf(tableau, v);
@@ -176,9 +244,15 @@ export function separateMirCuts(tableau: Tableau, original: OriginalRows): Cut[]
     for (let r = 0; r < original.rows.length; r++) {
         const cut = separateFromRow(original, r, variableData);
         if (cut !== null) cuts.push(cut);
-        // All-binary rows also get a lifted cover cut (cover.ts).
+        // All-binary rows get lifted 0-1 cover cuts; general/mixed rows get
+        // lifted mixed-binary or mixed-integer cover cuts (cover.ts).
         const cover = separateCoverCut(original.rows[r], variableData);
-        if (cover !== null) cuts.push(cover);
+        if (cover !== null) {
+            cuts.push(cover);
+        } else {
+            const mixedCover = separateMixedCoverCut(original.rows[r], variableData, original.vub);
+            if (mixedCover !== null) cuts.push(mixedCover);
+        }
     }
     return cuts;
 }
@@ -494,6 +568,18 @@ function mirCut(
  * @returns False if the cut is numerically unusable.
  */
 function addLinearCut(tableau: Tableau, alpha: Map<number, number>, beta: number): boolean {
+    // Check dynamism in clean x-space before tableau substitution introduces
+    // floating-point cancellation noise.
+    let xMax = 0;
+    let xMin = Infinity;
+    for (const a of alpha.values()) {
+        const m = Math.abs(a);
+        if (m === 0) continue;
+        if (m > xMax) xMax = m;
+        if (m < xMin) xMin = m;
+    }
+    if (xMax === 0 || xMax / xMin > 1e7) return false;
+
     const width = tableau.width;
     const matrix = tableau.matrix;
     const row = new Float64Array(width);
@@ -514,18 +600,51 @@ function addLinearCut(tableau: Tableau, alpha: Map<number, number>, beta: number
             }
         }
     }
+    // Only add if still violated in tableau space.
+    if (rhs >= -1e-6 * Math.max(1, xMax)) return false;
+
     let largest = 0;
-    let smallest = Infinity;
     for (let c = 1; c < width; c++) {
         const m = Math.abs(row[c]);
-        if (m < 1e-11) {
-            row[c] = 0;
-            continue;
-        }
         if (m > largest) largest = m;
+    }
+    if (largest === 0) return false;
+
+    // Zero tiny cancellation noise (|row[c]| < 1e-9 * largest). For negative
+    // noise entries (which correspond to positive cut coefficients on s_c >= 0),
+    // relax rhs conservatively by |row[c]| * range_c so the cut stays valid.
+    const noiseTol = Math.max(1e-11, 1e-9 * largest);
+    const boundRange = tableau.boundRange;
+    const nRanges = boundRange.length;
+    const varIndexByCol = tableau.varIndexByCol;
+    let relax = 0;
+    let smallest = Infinity;
+    for (let c = 1; c < width; c++) {
+        const val = row[c];
+        const m = Math.abs(val);
+        if (m < noiseTol) {
+            if (val < 0) {
+                const v = varIndexByCol[c];
+                const r = v < nRanges ? boundRange[v] : Infinity;
+                if (r !== Infinity) {
+                    relax += -val * r;
+                    row[c] = 0;
+                    continue;
+                }
+                // Unbounded nonbasic variable cannot be relaxed out safely:
+                // keep it in the dynamism test so numerically unsafe cuts are rejected.
+            } else {
+                // Dropping a positive row[c] (which relaxes sum row[c] s_c <= rhs
+                // since s_c >= 0) only weakens the cut — always valid!
+                row[c] = 0;
+                continue;
+            }
+        }
         if (m < smallest) smallest = m;
     }
-    if (largest === 0 || largest / smallest > 1e8) return false;
+    rhs += relax;
+    if (rhs >= -1e-6 * Math.max(1, largest)) return false;
+    if (smallest === Infinity || largest / smallest > 1e8) return false;
     appendCutTableauRow(tableau, rhs, row, largest);
     return true;
 }

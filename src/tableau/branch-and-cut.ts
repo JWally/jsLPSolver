@@ -27,7 +27,14 @@ import {
 import { Pseudocosts, RELIABILITY, productScore } from "./pseudocosts";
 import { addGomoryCuts, removeSlackCuts, takeRangeRejections } from "./gomory";
 import { presolveRootTableau } from "./root-presolve";
-import { addMirCuts, captureOriginalRows, type OriginalRows } from "./mir";
+import {
+    SparseCutPool,
+    addMirCuts,
+    captureOriginalRows,
+    selectAndAddCuts,
+    separateMirCuts,
+    type OriginalRows,
+} from "./mir";
 
 /**
  * Interface for branch-and-cut solver services.
@@ -204,7 +211,8 @@ export function createBranchAndCutService(): BranchAndCutService {
         // Root presolve on the fresh tableau (bound propagation and big-M
         // coefficient tightening); only on the column-bounds path, before the
         // first pivot.
-        // The (presolved) original rows are kept for c-MIR separation.
+        // The (presolved) original rows are kept for c-MIR and cover separation.
+        const hasObjective = modelVariables.some((variable) => variable.cost !== 0);
         let originalRows: OriginalRows | null = null;
         if (usesBoundBranching(tableau) && tableau.pivotCount === 0) {
             if (!presolveRootTableau(tableau).feasible) {
@@ -303,11 +311,6 @@ export function createBranchAndCutService(): BranchAndCutService {
         // most-fractional rule.
         const pseudocosts = new Pseudocosts(tableau.nVars);
         const strongBranching = usesBoundBranching(tableau);
-        // Feasibility models (no objective) gain nothing from strong
-        // branching (every gain is zero) or from cuts (the bound is always
-        // zero): Sudoku took 4 nodes and 285 pivots with them, 1 and 140
-        // without.
-        const hasObjective = modelVariables.some((variable) => variable.cost !== 0);
         const LOOKAHEAD = 4;
         const MAX_STRONG_CANDIDATES = 10;
         let strongPivots = 0;
@@ -570,7 +573,8 @@ export function createBranchAndCutService(): BranchAndCutService {
             firstCutRow: number,
             relaxNoise: boolean,
             rounds = ROOT_CUT_ROUNDS,
-            age = false
+            age = false,
+            includeMir = true
         ): boolean => {
             const cutBudget = firstCutRow - 1;
             let total = 0;
@@ -580,7 +584,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 const before = tableau.evaluation;
                 const perRound = Math.min(cutBudget - total, Math.max(10, cutBudget >> 2));
                 let added = addGomoryCuts(tableau, perRound, relaxNoise);
-                if (originalRows !== null && total + added < cutBudget) {
+                if (includeMir && originalRows !== null && total + added < cutBudget) {
                     added += addMirCuts(
                         tableau,
                         originalRows,
@@ -606,42 +610,103 @@ export function createBranchAndCutService(): BranchAndCutService {
             }
             return true;
         };
+        /**
+         * Sparse-only root separation loop (c-MIR + lifted knapsack/mixed-binary/
+         * mixed-integer covers) with a reusable cut pool and per-round slack aging.
+         * Unlike dense Gomory cuts, original-row sparse cuts stay small and well-
+         * conditioned across many rounds, allowing multiple covers per capacity row
+         * to close the root gap (MIPLIB qnet1, p0548, fiber, vpm2, gesa2).
+         */
+        const runSparseCutLoop = (firstCutRow: number, rootEvaluation: number): boolean => {
+            if (originalRows === null) return true;
+            const SPARSE_MAX_ROUNDS = 8;
+            const SPARSE_PARALLELISM = 0.5;
+            const cutBudget = Math.min(firstCutRow - 1, 80);
+            const pool = new SparseCutPool();
+            let stalled = 0;
+            for (let round = 0; round < SPARSE_MAX_ROUNDS; round++) {
+                if (hasTimeout && Date.now() >= terminalTime) break;
+                const activeCuts = tableau.height - firstCutRow;
+                if (activeCuts >= cutBudget) break;
+                const before = tableau.evaluation;
+                const fresh = separateMirCuts(tableau, originalRows);
+                pool.addCuts(fresh);
+                const candidates = pool.separateViolated(tableau);
+                const perRound = Math.min(cutBudget - activeCuts, Math.max(15, cutBudget >> 2));
+                const added = selectAndAddCuts(tableau, candidates, perRound, SPARSE_PARALLELISM);
+                if (added === 0) break;
+                tableau.simplex();
+                if (!tableau.feasible) return false;
+                if (tableau.isIntegral()) break;
+                removeSlackCuts(tableau, firstCutRow);
+                const totalGain = tableau.evaluation - rootEvaluation;
+                const roundGain = tableau.evaluation - before;
+                const minGain = Math.max(
+                    totalGain * 0.01,
+                    1e-5 * Math.max(1, Math.abs(tableau.evaluation))
+                );
+                if (roundGain <= minGain) {
+                    if (++stalled >= 2) break;
+                } else {
+                    stalled = 0;
+                }
+            }
+            return true;
+        };
+
         const addRootCuts = (): void => {
             const firstCutRow = tableau.height;
             const rootEvaluation = tableau.evaluation;
             const beforeCuts = takeSnapshot();
+
+            // Phase A: for medium/large MIPs (excluding tiny models and huge
+            // dense-cost tableaus), run an aged sparse-only cut pool loop first.
+            const useSparseLoop =
+                originalRows !== null &&
+                firstCutRow >= 60 &&
+                firstCutRow * tableau.width <= 2_000_000;
+            if (useSparseLoop) {
+                if (!runSparseCutLoop(firstCutRow, rootEvaluation)) {
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+                if (tableau.isIntegral()) {
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+            }
+
+            // Phase B: dense Gomory cuts (+ optional probe for noise-relaxed Gomory cuts).
+            const afterSparseRow = tableau.height;
+            const afterSparseEval = tableau.evaluation;
+            const beforeGomory = afterSparseRow > firstCutRow ? takeSnapshot() : null;
             takeRangeRejections();
-            if (!runCutRounds(firstCutRow, false)) {
+            if (!runCutRounds(afterSparseRow, false, ROOT_CUT_ROUNDS, false, !useSparseLoop)) {
+                if (beforeGomory !== null) releaseSnapshot(beforeGomory);
                 releaseSnapshot(beforeCuts);
                 return;
             }
-            // Probe: Gomory cuts with noise-sized coefficients relaxed away
-            // (instead of the whole cut being rejected for its coefficient
-            // range) are far more numerous. On most models the extra rows
-            // cost more per node than their bound gain saves, and nothing
-            // measured at the root predicts which. The one clear case is
-            // when they make the root LP integral, which solves the problem
-            // outright (MIPLIB mod010: 753 nodes -> 1). So when the plain
-            // pass rejected more cuts than it kept (mod010: 80 against 2;
-            // where most survive the retry is pure overhead), try again from
-            // the root with the relaxed ones and keep that only if it closes
-            // the problem; otherwise
-            // restore the plain result exactly, pivot count included (the
-            // search budgets strong branching and snapshots from it).
-            const lostMostCuts = takeRangeRejections() > tableau.height - firstCutRow;
+            const lostMostCuts = takeRangeRejections() > tableau.height - afterSparseRow;
             if ((lostMostCuts || aggressiveRootCuts) && !tableau.isIntegral()) {
                 const plain = takeSnapshot();
                 const plainEvaluation = tableau.evaluation;
                 const plainPivots = tableau.pivotCount;
-                tableau.loadSnapshot(beforeCuts);
+                tableau.loadSnapshot(beforeGomory ?? beforeCuts);
                 tableau.feasible = true;
-                tableau.evaluation = rootEvaluation;
-                const feasible = runCutRounds(firstCutRow, true, PROBE_ROUNDS, aggressiveRootCuts);
+                tableau.evaluation = afterSparseEval;
+                const feasible = runCutRounds(
+                    afterSparseRow,
+                    true,
+                    PROBE_ROUNDS,
+                    aggressiveRootCuts,
+                    !useSparseLoop
+                );
                 if (!feasible || tableau.isIntegral() || aggressiveRootCuts) {
                     if (feasible && !tableau.isIntegral()) {
                         removeSlackCuts(tableau, firstCutRow);
                     }
                     releaseSnapshot(plain);
+                    if (beforeGomory !== null) releaseSnapshot(beforeGomory);
                     releaseSnapshot(beforeCuts);
                     return;
                 }
@@ -651,12 +716,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 tableau.pivotCount = plainPivots;
                 releaseSnapshot(plain);
             }
-            // Cut rows are dense and make every later pivot costlier. With an
-            // integral objective, cuts that leave the rounded bound where it
-            // was cannot prune anything the root bound could not, so they are
-            // dropped (Vendor Selection: 1482.33 -> 1482.79, both round to
-            // 1483). A small relative gain alone is no reason to drop them:
-            // on Monster II it is what closes the problem at the root.
+            if (beforeGomory !== null) releaseSnapshot(beforeGomory);
             const roundedUp = (bound: number): number => {
                 const slack = 1e-6 * Math.max(1, Math.abs(bound));
                 return Math.ceil((bound - slack) / objectiveStep) * objectiveStep;
