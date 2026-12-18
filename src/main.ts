@@ -19,7 +19,10 @@ import ReformatLP from "./external/lpsolve/reformat";
 import { createBranchAndCutService } from "./tableau/branch-and-cut";
 import { createEnhancedBranchAndCutService } from "./tableau/enhanced-branch-and-cut";
 import { createIncrementalBranchAndCutService } from "./tableau/incremental-branch-and-cut";
-import type { Model as ModelDefinition, SolveResult } from "./types/solver";
+import { isSparseEligible, shouldUseSparseAuto } from "./sparse/csc";
+import { solveSparseModel } from "./sparse/revised-simplex";
+import { solveParallel } from "./parallel/parallel-solve";
+import type { Model as ModelDefinition, ParallelSolveOptions, SolveResult } from "./types/solver";
 
 // Global environment declarations for UMD compatibility
 declare const define: ((deps: unknown[], factory: () => Solver) => void) | undefined;
@@ -140,6 +143,22 @@ class Solver {
             return this.solveWithExternalSolver(model as ModelDefinition);
         }
 
+        // Route eligible pure JSON LPs to the sparse revised dual simplex engine
+        if (!(model instanceof Model) && !full) {
+            const jsonModel = model as ModelDefinition;
+            const engine = jsonModel.options?.engine ?? "auto";
+            if (
+                (engine === "sparse" && isSparseEligible(jsonModel)) ||
+                (engine === "auto" && shouldUseSparseAuto(jsonModel))
+            ) {
+                const sparseResult = solveSparseModel(jsonModel, precision);
+                if (sparseResult !== null) {
+                    this.lastSolvedModel = null;
+                    return sparseResult;
+                }
+            }
+        }
+
         // Solve with internal solver
         let modelInstance: Model;
         if (!(model instanceof Model)) {
@@ -160,6 +179,105 @@ class Solver {
             return solution;
         }
 
+        return this.buildSimplifiedResult(solution);
+    }
+
+    /** Check whether a JSON model definition declares any integer or binary variables. */
+    private hasIntegerVariables(model: ModelDefinition): boolean {
+        if (model.ints) {
+            for (const key of Object.keys(model.ints)) {
+                if (model.ints[key]) return true;
+            }
+        }
+        if (model.binaries) {
+            for (const key of Object.keys(model.binaries)) {
+                if (model.binaries[key]) return true;
+            }
+        }
+        return false;
+    }
+
+    /** Apply timeout/tolerance overrides without mutating the caller's model object. */
+    private applyAsyncOverrides(
+        model: ModelDefinition,
+        options?: ParallelSolveOptions
+    ): ModelDefinition {
+        if (options?.timeout === undefined && options?.tolerance === undefined) {
+            return model;
+        }
+        const nextOptions = { ...(model.options ?? {}) };
+        if (options.timeout !== undefined) nextOptions.timeout = options.timeout;
+        if (options.tolerance !== undefined) nextOptions.tolerance = options.tolerance;
+        return {
+            ...model,
+            timeout: options.timeout !== undefined ? options.timeout : model.timeout,
+            tolerance: options.tolerance !== undefined ? options.tolerance : model.tolerance,
+            options: nextOptions,
+        };
+    }
+
+    /**
+     * Solve a linear or mixed-integer programming problem asynchronously, using
+     * multi-core parallel branch-and-bound on Node.js when beneficial.
+     *
+     * Falls back with zero thread-spawn overhead to synchronous `Solve()` for
+     * `Model` instances, multi-objective models, external solvers, pure LPs,
+     * `workers === 1`, custom B&C strategies, or tiny MIPs solved in the root phase.
+     *
+     * @param model - Problem definition (JSON format or Model instance)
+     * @param options - Parallel worker count and standard solve options
+     * @returns Promise resolving to Solution object or simplified SolveResult
+     */
+    async SolveAsync<_TVariable extends string = string>(
+        model: ModelDefinition | Model,
+        options?: ParallelSolveOptions
+    ): Promise<SolveResult | unknown> {
+        let targetModel = model;
+        if (options?.validate && !(targetModel instanceof Model)) {
+            for (const test in validation) {
+                const validator = (validation as Record<string, ValidationFn>)[test];
+                if (typeof validator === "function") {
+                    targetModel = validator(targetModel as ModelDefinition);
+                }
+            }
+        }
+
+        if (!targetModel) {
+            throw new Error("Solver requires a model to operate on");
+        }
+
+        if (targetModel instanceof Model) {
+            return this.Solve(targetModel, options?.precision, options?.full, false);
+        }
+
+        const modelDef = targetModel as ModelDefinition;
+        const isMultiObjective =
+            typeof modelDef.optimize === "object" && Object.keys(modelDef.optimize).length > 1;
+        const usesCustomStrategy = Boolean(
+            modelDef.options?.nodeSelection ||
+                modelDef.options?.branching ||
+                modelDef.options?.useIncremental ||
+                modelDef.options?.keep_solutions
+        );
+
+        if (
+            isMultiObjective ||
+            modelDef.external ||
+            !this.hasIntegerVariables(modelDef) ||
+            options?.workers === 1 ||
+            usesCustomStrategy
+        ) {
+            const syncModel = this.applyAsyncOverrides(modelDef, options);
+            return this.Solve(syncModel, options?.precision, options?.full, false);
+        }
+
+        const { model: modelInstance, solution } = await solveParallel(modelDef, options);
+        this.lastSolvedModel = modelInstance;
+        solution.solutionSet = solution.generateSolutionSet();
+
+        if (options?.full) {
+            return solution;
+        }
         return this.buildSimplifiedResult(solution);
     }
 

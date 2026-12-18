@@ -24,6 +24,7 @@ export type {
     ModelDefinition,
     Numeral,
     ObjectiveDirection,
+    ParallelSolveOptions,
     Solution,
     SolveOptions,
     SolveResult,

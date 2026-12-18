@@ -56,6 +56,26 @@ export interface SolveOptions {
     presolve?: boolean;
     /** Use incremental state management for branch-and-bound (experimental; stores checkpoints to avoid full restores). */
     useIncremental?: boolean;
+    /** LP solver engine selection: "auto" (default), "dense" (dense tableau), or "sparse" (sparse revised dual simplex). */
+    engine?: "auto" | "dense" | "sparse";
+}
+
+/**
+ * Configuration options for multi-core parallel branch-and-bound (`solver.SolveAsync`).
+ */
+export interface ParallelSolveOptions {
+    /** Number of worker threads to use (default: auto-detected from CPU count). */
+    workers?: number;
+    /** Numerical precision tolerance for integer constraints (default: 1e-8). */
+    precision?: number;
+    /** If true, return the full Solution/MilpSolution object; otherwise return simplified result. */
+    full?: boolean;
+    /** If true, run model through validation functions before solving. */
+    validate?: boolean;
+    /** Maximum solve time in milliseconds (overrides model.timeout / model.options.timeout). */
+    timeout?: number;
+    /** Optimality tolerance for early termination (overrides model.tolerance / model.options.tolerance). */
+    tolerance?: number;
 }
 
 /**

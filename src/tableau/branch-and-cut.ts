@@ -15,6 +15,7 @@
 import type Tableau from "./tableau";
 import type { Branch, BranchCut } from "./types";
 import type { NodeSnapshot } from "./backup";
+import type { ParallelContext, WorkNode } from "../parallel/protocol";
 import { BranchMinHeap } from "./min-heap";
 import {
     actualValue,
@@ -27,7 +28,14 @@ import {
 import { Pseudocosts, RELIABILITY, productScore } from "./pseudocosts";
 import { addGomoryCuts, removeSlackCuts, takeRangeRejections } from "./gomory";
 import { presolveRootTableau } from "./root-presolve";
-import { addMirCuts, captureOriginalRows, type OriginalRows } from "./mir";
+import {
+    SparseCutPool,
+    addMirCuts,
+    captureOriginalRows,
+    selectAndAddCuts,
+    separateMirCuts,
+    type OriginalRows,
+} from "./mir";
 
 /**
  * Interface for branch-and-cut solver services.
@@ -37,7 +45,7 @@ export interface BranchAndCutService {
     /** Apply bound cuts and re-solve the LP relaxation. */
     applyCuts(tableau: Tableau, branchingCuts: BranchCut[]): void;
     /** Run the full branch-and-cut algorithm to find an integer-optimal solution. */
-    branchAndCut(tableau: Tableau): void;
+    branchAndCut(tableau: Tableau, parallelCtx?: ParallelContext): void;
 }
 
 /** Helper to create a BranchCut object. */
@@ -101,16 +109,30 @@ export function createBranchAndCutService(): BranchAndCutService {
         return setVariableBounds(tableau, cut.varIndex, lb, ub);
     };
 
-    const solveNode = (tableau: Tableau, boundsOk: boolean): void => {
+    const solveNode = (tableau: Tableau, boundsOk: boolean, cycleGuard = false): void => {
         if (!boundsOk) {
             tableau.feasible = false;
             return;
         }
-        tableau.simplex();
+        if (cycleGuard && tableau.dualIterationLimit === 0) {
+            // Guard against degenerate phase1Fast cycling when initialRHS >> cycling RHS:
+            // interrupting once resets initialRHS to the cycle's own RHS so phase1Fast's
+            // built-in stall detector cleanly falls back to phase1Robust.
+            const safetyLimit = 4 * Math.max(tableau.height, tableau.width);
+            tableau.dualIterationLimit = safetyLimit;
+            tableau.simplex();
+            tableau.dualIterationLimit = 0;
+            if (tableau.iterationLimited) {
+                tableau.iterationLimited = false;
+                tableau.simplex();
+            }
+        } else {
+            tableau.simplex();
+        }
         applyMIRCuts(tableau);
     };
 
-    const applyCuts = (tableau: Tableau, branchingCuts: BranchCut[]): void => {
+    const applyCuts = (tableau: Tableau, branchingCuts: BranchCut[], cycleGuard = false): void => {
         tableau.restore();
 
         if (usesBoundBranching(tableau)) {
@@ -118,39 +140,50 @@ export function createBranchAndCutService(): BranchAndCutService {
             for (let c = 0; boundsOk && c < branchingCuts.length; c++) {
                 boundsOk = tightenBound(tableau, branchingCuts[c]);
             }
-            solveNode(tableau, boundsOk);
+            solveNode(tableau, boundsOk, cycleGuard);
             return;
         }
         tableau.addCutConstraints(branchingCuts);
-        solveNode(tableau, true);
+        solveNode(tableau, true, cycleGuard);
     };
 
     // Plunging: solve one child directly from its parent's optimal tableau by
     // adding only the new bound row. The parent basis stays dual feasible, so
     // phase 1 runs as a dual simplex and usually needs a pivot or two, instead
     // of restoring the root and re-solving every bound on the path.
-    const applyCutInPlace = (tableau: Tableau, cut: BranchCut): void => {
+    const applyCutInPlace = (tableau: Tableau, cut: BranchCut, cycleGuard = false): void => {
         if (usesBoundBranching(tableau)) {
-            solveNode(tableau, tightenBound(tableau, cut));
+            solveNode(tableau, tightenBound(tableau, cut), cycleGuard);
             return;
         }
         tableau.addCutConstraints([cut]);
-        solveNode(tableau, true);
+        solveNode(tableau, true, cycleGuard);
     };
 
-    const branchAndCut = (tableau: Tableau): void => {
+    const branchAndCut = (tableau: Tableau, parallelCtx?: ParallelContext): void => {
+        const isRootParallel = parallelCtx?.mode === "root";
+        const isWorkerParallel = parallelCtx?.mode === "worker";
         const branches = new BranchMinHeap();
         let iterations = 0;
         const tolerance = tableau.model?.tolerance ?? 0;
         let toleranceFlag = true;
-        const hasTimeout = !!tableau.model?.timeout;
+        const hasTimeout =
+            parallelCtx?.hasTimeout !== undefined
+                ? parallelCtx.hasTimeout
+                : !!tableau.model?.timeout;
         let terminalTime = 1e99;
 
         if (hasTimeout) {
-            terminalTime = Date.now() + tableau.model.timeout;
+            terminalTime =
+                parallelCtx?.terminalTime !== undefined
+                    ? parallelCtx.terminalTime
+                    : Date.now() + (tableau.model?.timeout ?? 0);
         }
 
-        let bestEvaluation = Infinity;
+        let bestEvaluation =
+            isWorkerParallel && parallelCtx?.readSharedBest
+                ? parallelCtx.readSharedBest()
+                : Infinity;
         let incumbentValues: Float64Array | null = null;
         // On the column-bounds path the incumbent's tableau is kept as a
         // snapshot: re-solving its node from the root by its branching bounds
@@ -204,9 +237,10 @@ export function createBranchAndCutService(): BranchAndCutService {
         // Root presolve on the fresh tableau (bound propagation and big-M
         // coefficient tightening); only on the column-bounds path, before the
         // first pivot.
-        // The (presolved) original rows are kept for c-MIR separation.
+        // The (presolved) original rows are kept for c-MIR and cover separation.
+        const hasObjective = modelVariables.some((variable) => variable.cost !== 0);
         let originalRows: OriginalRows | null = null;
-        if (usesBoundBranching(tableau) && tableau.pivotCount === 0) {
+        if (!isWorkerParallel && usesBoundBranching(tableau) && tableau.pivotCount === 0) {
             if (!presolveRootTableau(tableau).feasible) {
                 tableau.feasible = false;
                 tableau.branchAndCutIterations = 0;
@@ -215,10 +249,21 @@ export function createBranchAndCutService(): BranchAndCutService {
             originalRows = captureOriginalRows(tableau);
         }
 
-        const branch = createBranch(-Infinity, []);
+        const initialNode = isWorkerParallel ? parallelCtx?.initialNode : undefined;
+        const branch =
+            initialNode !== undefined
+                ? (() => {
+                      const b = createBranch(initialNode.relaxedEvaluation, initialNode.cuts);
+                      b.lastCut = initialNode.lastCut;
+                      b.branchFractionality = initialNode.branchFractionality;
+                      return b;
+                  })()
+                : createBranch(-Infinity, []);
         let acceptableThreshold: number;
 
         branches.push(branch);
+        let liveOpen = 1;
+        let nodesSinceSplit = 0;
 
         // Child to solve next in place (see applyCutInPlace), with its new cut.
         let diveBranch: Branch | null = null;
@@ -301,16 +346,24 @@ export function createBranchAndCutService(): BranchAndCutService {
         // capped relative to the search's (deterministic work, no clock).
         // The rows path (MIR cuts, optional objectives) keeps the
         // most-fractional rule.
-        const pseudocosts = new Pseudocosts(tableau.nVars);
+        const pseudocosts = parallelCtx?.pseudocosts ?? new Pseudocosts(tableau.nVars);
+        const recordPseudocost = (
+            varIndex: number,
+            up: boolean,
+            distance: number,
+            gain: number
+        ): void => {
+            pseudocosts.record(varIndex, up, distance, gain);
+            if (isRootParallel && parallelCtx?.rootObservations !== undefined) {
+                parallelCtx.rootObservations.push([varIndex, up, distance, gain]);
+            }
+        };
         const strongBranching = usesBoundBranching(tableau);
-        // Feasibility models (no objective) gain nothing from strong
-        // branching (every gain is zero) or from cuts (the bound is always
-        // zero): Sudoku took 4 nodes and 285 pivots with them, 1 and 140
-        // without.
-        const hasObjective = modelVariables.some((variable) => variable.cost !== 0);
         const LOOKAHEAD = 4;
         const MAX_STRONG_CANDIDATES = 10;
-        let strongPivots = 0;
+        let strongPivots = parallelCtx?.strongPivots ?? 0;
+        const strongAllowance =
+            isWorkerParallel && parallelCtx?.workerCount ? 2e8 / parallelCtx.workerCount : 2e8;
         const candidateIndex: number[] = [];
         const candidateValue: number[] = [];
         const candidateFraction: number[] = [];
@@ -325,7 +378,7 @@ export function createBranchAndCutService(): BranchAndCutService {
         // mod010-size tableaus spending most pivots in strong branching.
         // 4x/50 had the best shifted geometric mean over MIPLIB 3.
         const STRONG_PIVOT_FACTOR = 4;
-        const STRONG_WORK_ALLOWANCE = 2e8;
+        const STRONG_WORK_ALLOWANCE = strongAllowance;
         const STRONG_MIN_PIVOTS = 50;
         let nodePivotAverage = -1;
         const strongBranchGain = (cut: BranchCut, nodeEvaluation: number): number => {
@@ -431,6 +484,9 @@ export function createBranchAndCutService(): BranchAndCutService {
                         if (prevBest !== null) releaseSnapshot(prevBest);
                         bestEvaluation = tableau.evaluation;
                         tableau.__isIntegral = true;
+                        if (isWorkerParallel && parallelCtx?.onIncumbent) {
+                            parallelCtx.onIncumbent(bestEvaluation, bestSnapshot);
+                        }
                         if (cannotImprove(nodeEvaluation)) {
                             releaseSnapshot(nodeSnapshot);
                             return null;
@@ -459,6 +515,9 @@ export function createBranchAndCutService(): BranchAndCutService {
                         if (prevBest !== null) releaseSnapshot(prevBest);
                         bestEvaluation = tableau.evaluation;
                         tableau.__isIntegral = true;
+                        if (isWorkerParallel && parallelCtx?.onIncumbent) {
+                            parallelCtx.onIncumbent(bestEvaluation, bestSnapshot);
+                        }
                         if (cannotImprove(nodeEvaluation)) {
                             releaseSnapshot(nodeSnapshot);
                             return null;
@@ -472,8 +531,8 @@ export function createBranchAndCutService(): BranchAndCutService {
                         upGain = Infinity;
                     }
                     tableau.loadSnapshot(nodeSnapshot);
-                    pseudocosts.record(varIndex, false, f, downGain);
-                    pseudocosts.record(varIndex, true, 1 - f, upGain);
+                    recordPseudocost(varIndex, false, f, downGain);
+                    recordPseudocost(varIndex, true, 1 - f, upGain);
                     if (downGain === Infinity && upGain === Infinity) {
                         releaseSnapshot(nodeSnapshot);
                         return null;
@@ -570,7 +629,8 @@ export function createBranchAndCutService(): BranchAndCutService {
             firstCutRow: number,
             relaxNoise: boolean,
             rounds = ROOT_CUT_ROUNDS,
-            age = false
+            age = false,
+            includeMir = true
         ): boolean => {
             const cutBudget = firstCutRow - 1;
             let total = 0;
@@ -580,7 +640,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 const before = tableau.evaluation;
                 const perRound = Math.min(cutBudget - total, Math.max(10, cutBudget >> 2));
                 let added = addGomoryCuts(tableau, perRound, relaxNoise);
-                if (originalRows !== null && total + added < cutBudget) {
+                if (includeMir && originalRows !== null && total + added < cutBudget) {
                     added += addMirCuts(
                         tableau,
                         originalRows,
@@ -606,42 +666,103 @@ export function createBranchAndCutService(): BranchAndCutService {
             }
             return true;
         };
+        /**
+         * Sparse-only root separation loop (c-MIR + lifted knapsack/mixed-binary/
+         * mixed-integer covers) with a reusable cut pool and per-round slack aging.
+         * Unlike dense Gomory cuts, original-row sparse cuts stay small and well-
+         * conditioned across many rounds, allowing multiple covers per capacity row
+         * to close the root gap (MIPLIB qnet1, p0548, fiber, vpm2, gesa2).
+         */
+        const runSparseCutLoop = (firstCutRow: number, rootEvaluation: number): boolean => {
+            if (originalRows === null) return true;
+            const SPARSE_MAX_ROUNDS = 8;
+            const SPARSE_PARALLELISM = 0.5;
+            const cutBudget = Math.min(firstCutRow - 1, 80);
+            const pool = new SparseCutPool();
+            let stalled = 0;
+            for (let round = 0; round < SPARSE_MAX_ROUNDS; round++) {
+                if (hasTimeout && Date.now() >= terminalTime) break;
+                const activeCuts = tableau.height - firstCutRow;
+                if (activeCuts >= cutBudget) break;
+                const before = tableau.evaluation;
+                const fresh = separateMirCuts(tableau, originalRows);
+                pool.addCuts(fresh);
+                const candidates = pool.separateViolated(tableau);
+                const perRound = Math.min(cutBudget - activeCuts, Math.max(15, cutBudget >> 2));
+                const added = selectAndAddCuts(tableau, candidates, perRound, SPARSE_PARALLELISM);
+                if (added === 0) break;
+                tableau.simplex();
+                if (!tableau.feasible) return false;
+                if (tableau.isIntegral()) break;
+                removeSlackCuts(tableau, firstCutRow);
+                const totalGain = tableau.evaluation - rootEvaluation;
+                const roundGain = tableau.evaluation - before;
+                const minGain = Math.max(
+                    totalGain * 0.01,
+                    1e-5 * Math.max(1, Math.abs(tableau.evaluation))
+                );
+                if (roundGain <= minGain) {
+                    if (++stalled >= 2) break;
+                } else {
+                    stalled = 0;
+                }
+            }
+            return true;
+        };
+
         const addRootCuts = (): void => {
             const firstCutRow = tableau.height;
             const rootEvaluation = tableau.evaluation;
             const beforeCuts = takeSnapshot();
+
+            // Phase A: for medium/large MIPs (excluding tiny models and huge
+            // dense-cost tableaus), run an aged sparse-only cut pool loop first.
+            const useSparseLoop =
+                originalRows !== null &&
+                firstCutRow >= 60 &&
+                firstCutRow * tableau.width <= 2_000_000;
+            if (useSparseLoop) {
+                if (!runSparseCutLoop(firstCutRow, rootEvaluation)) {
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+                if (tableau.isIntegral()) {
+                    releaseSnapshot(beforeCuts);
+                    return;
+                }
+            }
+
+            // Phase B: dense Gomory cuts (+ optional probe for noise-relaxed Gomory cuts).
+            const afterSparseRow = tableau.height;
+            const afterSparseEval = tableau.evaluation;
+            const beforeGomory = afterSparseRow > firstCutRow ? takeSnapshot() : null;
             takeRangeRejections();
-            if (!runCutRounds(firstCutRow, false)) {
+            if (!runCutRounds(afterSparseRow, false, ROOT_CUT_ROUNDS, false, !useSparseLoop)) {
+                if (beforeGomory !== null) releaseSnapshot(beforeGomory);
                 releaseSnapshot(beforeCuts);
                 return;
             }
-            // Probe: Gomory cuts with noise-sized coefficients relaxed away
-            // (instead of the whole cut being rejected for its coefficient
-            // range) are far more numerous. On most models the extra rows
-            // cost more per node than their bound gain saves, and nothing
-            // measured at the root predicts which. The one clear case is
-            // when they make the root LP integral, which solves the problem
-            // outright (MIPLIB mod010: 753 nodes -> 1). So when the plain
-            // pass rejected more cuts than it kept (mod010: 80 against 2;
-            // where most survive the retry is pure overhead), try again from
-            // the root with the relaxed ones and keep that only if it closes
-            // the problem; otherwise
-            // restore the plain result exactly, pivot count included (the
-            // search budgets strong branching and snapshots from it).
-            const lostMostCuts = takeRangeRejections() > tableau.height - firstCutRow;
+            const lostMostCuts = takeRangeRejections() > tableau.height - afterSparseRow;
             if ((lostMostCuts || aggressiveRootCuts) && !tableau.isIntegral()) {
                 const plain = takeSnapshot();
                 const plainEvaluation = tableau.evaluation;
                 const plainPivots = tableau.pivotCount;
-                tableau.loadSnapshot(beforeCuts);
+                tableau.loadSnapshot(beforeGomory ?? beforeCuts);
                 tableau.feasible = true;
-                tableau.evaluation = rootEvaluation;
-                const feasible = runCutRounds(firstCutRow, true, PROBE_ROUNDS, aggressiveRootCuts);
+                tableau.evaluation = afterSparseEval;
+                const feasible = runCutRounds(
+                    afterSparseRow,
+                    true,
+                    PROBE_ROUNDS,
+                    aggressiveRootCuts,
+                    !useSparseLoop
+                );
                 if (!feasible || tableau.isIntegral() || aggressiveRootCuts) {
                     if (feasible && !tableau.isIntegral()) {
                         removeSlackCuts(tableau, firstCutRow);
                     }
                     releaseSnapshot(plain);
+                    if (beforeGomory !== null) releaseSnapshot(beforeGomory);
                     releaseSnapshot(beforeCuts);
                     return;
                 }
@@ -651,12 +772,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 tableau.pivotCount = plainPivots;
                 releaseSnapshot(plain);
             }
-            // Cut rows are dense and make every later pivot costlier. With an
-            // integral objective, cuts that leave the rounded bound where it
-            // was cannot prune anything the root bound could not, so they are
-            // dropped (Vendor Selection: 1482.33 -> 1482.79, both round to
-            // 1483). A small relative gain alone is no reason to drop them:
-            // on Monster II it is what closes the problem at the root.
+            if (beforeGomory !== null) releaseSnapshot(beforeGomory);
             const roundedUp = (bound: number): number => {
                 const slack = 1e-6 * Math.max(1, Math.abs(bound));
                 return Math.ceil((bound - slack) / objectiveStep) * objectiveStep;
@@ -671,11 +787,137 @@ export function createBranchAndCutService(): BranchAndCutService {
             releaseSnapshot(beforeCuts);
         };
 
+        const toWorkNode = (b: Branch): WorkNode => ({
+            relaxedEvaluation: b.relaxedEvaluation,
+            cuts: b.cuts,
+            lastCut: b.lastCut,
+            branchFractionality: b.branchFractionality,
+        });
+
+        const syncSharedBest = (): void => {
+            if (isWorkerParallel && parallelCtx?.readSharedBest) {
+                const sharedBest = parallelCtx.readSharedBest();
+                if (sharedBest < bestEvaluation) {
+                    bestEvaluation = sharedBest;
+                }
+            }
+        };
+
+        const donateOpenNodes = (): void => {
+            const idleCount = parallelCtx?.getIdleWorkers ? parallelCtx.getIdleWorkers() : 0;
+            if (idleCount <= 0) return;
+            const maxDonate =
+                diveBranch !== null
+                    ? Math.min(Math.ceil(liveOpen / 2), idleCount * 2)
+                    : liveOpen >= 2
+                      ? Math.min(Math.floor(liveOpen / 2), idleCount * 2)
+                      : 0;
+            if (maxDonate <= 0) return;
+            const donated: WorkNode[] = [];
+            while (donated.length < maxDonate && (diveBranch !== null || liveOpen > 1)) {
+                const candidate = nextFromHeap();
+                if (candidate === undefined) {
+                    liveOpen = 0;
+                    break;
+                }
+                candidate.done = true;
+                liveOpen--;
+                if (candidate.parentSnapshot) {
+                    snapshotBytes -= candidate.parentSnapshot.matrix.byteLength;
+                    releaseSnapshot(candidate.parentSnapshot);
+                    candidate.parentSnapshot = null;
+                }
+                if (!cannotImprove(candidate.relaxedEvaluation)) {
+                    donated.push(toWorkNode(candidate));
+                }
+            }
+            nodesSinceSplit = 0;
+            if (donated.length > 0 && parallelCtx?.onDonate) {
+                parallelCtx.onDonate(donated);
+            }
+        };
+
+        let rootExpandStartTime = 0;
         while (
             (diveBranch !== null || !branches.isEmpty() || recentSiblings.length > 0) &&
             toleranceFlag === true &&
             (!hasTimeout || Date.now() < terminalTime)
         ) {
+            if (isWorkerParallel) {
+                if (parallelCtx?.shouldStop && parallelCtx.shouldStop()) {
+                    parallelCtx.workerStopped = true;
+                    break;
+                }
+                if ((iterations & 15) === 0) {
+                    syncSharedBest();
+                }
+                if (nodesSinceSplit >= 8 && liveOpen > 0) {
+                    donateOpenNodes();
+                }
+            } else if (
+                isRootParallel &&
+                iterations >= 1 &&
+                tableau.savedState !== null &&
+                tableau.bounded
+            ) {
+                if (rootExpandStartTime === 0) {
+                    rootExpandStartTime = Date.now();
+                }
+                const totalOpen = liveOpen + (diveBranch !== null ? 1 : 0);
+                const targetFrontier = parallelCtx?.targetFrontier ?? 12;
+                const maxRootNodes = parallelCtx?.maxRootNodes ?? 24;
+                const maxRootExpandMs = parallelCtx?.maxRootExpandMs ?? 120;
+                const workerMinOpen = Math.max(2, targetFrontier >> 1);
+                const rootTimeExceeded =
+                    iterations >= 2 &&
+                    totalOpen >= workerMinOpen &&
+                    Date.now() - rootExpandStartTime >= maxRootExpandMs;
+                if (
+                    totalOpen >= targetFrontier ||
+                    (iterations >= maxRootNodes && totalOpen >= 2) ||
+                    rootTimeExceeded
+                ) {
+                    const exported: WorkNode[] = [];
+                    if (diveBranch !== null && !cannotImprove(diveBranch.relaxedEvaluation)) {
+                        exported.push(toWorkNode(diveBranch));
+                    }
+                    let popped = nextFromHeap();
+                    while (popped !== undefined) {
+                        popped.done = true;
+                        liveOpen--;
+                        if (popped.parentSnapshot) {
+                            snapshotBytes -= popped.parentSnapshot.matrix.byteLength;
+                            releaseSnapshot(popped.parentSnapshot);
+                            popped.parentSnapshot = null;
+                        }
+                        if (!cannotImprove(popped.relaxedEvaluation)) {
+                            exported.push(toWorkNode(popped));
+                        }
+                        popped = nextFromHeap();
+                    }
+                    diveBranch = null;
+                    diveCut = null;
+                    recentSiblings.length = 0;
+                    liveOpen = 0;
+                    if (exported.length >= 2) {
+                        parallelCtx!.rootFrontier = exported;
+                        parallelCtx!.rootBestEvaluation = bestEvaluation;
+                        parallelCtx!.rootBestSnapshot = bestSnapshot;
+                        parallelCtx!.rootPaused = true;
+                        break;
+                    }
+                    if (exported.length === 1) {
+                        const sole = createBranch(exported[0].relaxedEvaluation, exported[0].cuts);
+                        sole.lastCut = exported[0].lastCut;
+                        sole.branchFractionality = exported[0].branchFractionality;
+                        branches.push(sole);
+                        liveOpen = 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+
             if (tableau.model?.isMinimization) {
                 acceptableThreshold = tableau.bestPossibleEval * (1 + tolerance);
             } else {
@@ -685,6 +927,11 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (tolerance > 0) {
                 if (bestEvaluation < acceptableThreshold) {
                     toleranceFlag = false;
+                    if (isWorkerParallel && parallelCtx?.requestStop) {
+                        parallelCtx.requestStop();
+                        parallelCtx.workerStopped = true;
+                    }
+                    break;
                 }
             }
 
@@ -692,7 +939,7 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (diveBranch !== null) {
                 activeBranch = diveBranch;
                 const pivotsBefore = tableau.pivotCount;
-                applyCutInPlace(tableau, diveCut!);
+                applyCutInPlace(tableau, diveCut!, isWorkerParallel);
                 nodePivotAverage = ema(nodePivotAverage, tableau.pivotCount - pivotsBefore);
                 diveBranch = null;
                 diveCut = null;
@@ -701,6 +948,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 if (selected === undefined) break;
                 activeBranch = selected;
                 activeBranch.done = true;
+                liveOpen--;
                 const parentSnapshot = activeBranch.parentSnapshot;
                 if (parentSnapshot) {
                     snapshotBytes -= parentSnapshot.matrix.byteLength;
@@ -714,7 +962,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                 if (parentSnapshot) {
                     tableau.loadSnapshot(parentSnapshot);
                     releaseSnapshot(parentSnapshot);
-                    applyCutInPlace(tableau, activeBranch.lastCut!);
+                    applyCutInPlace(tableau, activeBranch.lastCut!, isWorkerParallel);
                     const cells = tableau.height * tableau.width;
                     // snapshot taken at push + loaded now, then the in-place solve
                     snapshotRouteWork = ema(
@@ -722,7 +970,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                         2 * COPY_COST * cells + (tableau.pivotCount - pivotsBefore) * cells
                     );
                 } else {
-                    applyCuts(tableau, activeBranch.cuts);
+                    applyCuts(tableau, activeBranch.cuts, isWorkerParallel);
                     if (activeBranch.cuts.length > 0) {
                         const cells = tableau.height * tableau.width;
                         restoreWorkPerCut = ema(
@@ -737,13 +985,18 @@ export function createBranchAndCutService(): BranchAndCutService {
             const cuts = activeBranch.cuts;
 
             iterations++;
+            nodesSinceSplit++;
             if (tableau.feasible === false) {
                 continue;
             }
-            if (iterations === 1 && strongBranching && hasObjective) {
+            if (iterations === 1 && !isWorkerParallel && strongBranching && hasObjective) {
                 addRootCuts();
                 // addRootCuts re-solves, so re-read feasibility (TS narrowed it).
                 if ((tableau.feasible as boolean) === false) continue;
+            }
+            if (iterations === 1 && !isWorkerParallel && !tableau.bounded) {
+                tableau.branchAndCutIterations = iterations;
+                return;
             }
 
             const evaluation = tableau.evaluation;
@@ -751,12 +1004,15 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (branchedOn !== undefined && activeBranch.branchFractionality !== undefined) {
                 const f = activeBranch.branchFractionality;
                 const up = branchedOn.type === "min";
-                pseudocosts.record(
+                recordPseudocost(
                     branchedOn.varIndex,
                     up,
                     up ? 1 - f : f,
                     evaluation - activeBranch.relaxedEvaluation
                 );
+            }
+            if (isWorkerParallel) {
+                syncSharedBest();
             }
             if (evaluation > bestEvaluation) {
                 continue;
@@ -786,7 +1042,7 @@ export function createBranchAndCutService(): BranchAndCutService {
             if (tableau.isIntegral() === true) {
                 tableau.__isIntegral = true;
 
-                if (iterations === 1) {
+                if (iterations === 1 && !isWorkerParallel) {
                     tableau.branchAndCutIterations = iterations;
                     return;
                 }
@@ -797,6 +1053,9 @@ export function createBranchAndCutService(): BranchAndCutService {
                 bestSnapshot = takeSnapshot();
                 if (prevBest !== null) releaseSnapshot(prevBest);
                 bestEvaluation = evaluation;
+                if (isWorkerParallel && parallelCtx?.onIncumbent) {
+                    parallelCtx.onIncumbent(bestEvaluation, bestSnapshot);
+                }
                 if (guidedDive) {
                     const integerVariables = tableau.model.integerVariables;
                     if (
@@ -827,7 +1086,7 @@ export function createBranchAndCutService(): BranchAndCutService {
                     tableau.model.solutions.push(store);
                 }
             } else {
-                if (iterations === 1) {
+                if (iterations === 1 && !isWorkerParallel) {
                     tableau.save();
                 }
 
@@ -887,6 +1146,26 @@ export function createBranchAndCutService(): BranchAndCutService {
                     diveCut = chosenDownInfeasible ? cutHigh : cutLow;
                     continue;
                 }
+                if (isRootParallel) {
+                    // Best-first balanced expansion during the tiny root split phase
+                    // so every worker receives a shallow, evenly sized subtree.
+                    if (useSnapshots && snapshotBytes < SNAPSHOT_BUDGET_BYTES) {
+                        const snapLow =
+                            recycledNodeSnapshot !== null ? recycledNodeSnapshot : takeSnapshot();
+                        recycledNodeSnapshot = null;
+                        const snapHigh = takeSnapshot();
+                        snapshotBytes += snapLow.matrix.byteLength + snapHigh.matrix.byteLength;
+                        branchLow.parentSnapshot = snapLow;
+                        branchHigh.parentSnapshot = snapHigh;
+                    } else if (recycledNodeSnapshot !== null) {
+                        releaseSnapshot(recycledNodeSnapshot);
+                        recycledNodeSnapshot = null;
+                    }
+                    branches.push(branchLow);
+                    branches.push(branchHigh);
+                    liveOpen += 2;
+                    continue;
+                }
                 // Guided diving: with an incumbent, dive toward its value of the
                 // branching variable; otherwise toward the nearer integer.
                 const diveUp =
@@ -918,15 +1197,32 @@ export function createBranchAndCutService(): BranchAndCutService {
                 }
                 branches.push(sibling);
                 recentSiblings.push(sibling);
+                liveOpen++;
             }
         }
 
-        if (bestSnapshot !== null) {
-            tableau.loadSnapshot(bestSnapshot);
-            tableau.feasible = true;
-            tableau.evaluation = bestEvaluation;
-        } else if (bestBranch !== null) {
-            applyCuts(tableau, bestBranch.cuts);
+        if (isWorkerParallel && parallelCtx) {
+            parallelCtx.strongPivots = strongPivots;
+        }
+
+        if (
+            isWorkerParallel &&
+            hasTimeout &&
+            Date.now() >= terminalTime &&
+            parallelCtx?.requestStop
+        ) {
+            parallelCtx.requestStop();
+            parallelCtx.workerStopped = true;
+        }
+
+        if (!isWorkerParallel && !(isRootParallel && parallelCtx?.rootPaused)) {
+            if (bestSnapshot !== null) {
+                tableau.loadSnapshot(bestSnapshot);
+                tableau.feasible = true;
+                tableau.evaluation = bestEvaluation;
+            } else if (bestBranch !== null) {
+                applyCuts(tableau, bestBranch.cuts);
+            }
         }
         tableau.branchAndCutIterations = iterations;
     };
