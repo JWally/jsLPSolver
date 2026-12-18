@@ -250,7 +250,6 @@ export function removeSlackCuts(tableau: Tableau, firstCutRow: number): number {
             rowByVarIndex[v] = -1;
             tableau.variablesPerIndex[v] = undefined;
             tableau.availableIndexes.push(v);
-            slacks.delete(v);
             continue;
         }
         if (write !== row) {
