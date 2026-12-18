@@ -38,6 +38,10 @@ const createAliases = (useShim = false) =>
                       find: "./parallel/parallel-solve",
                       replacement: path.resolve(__dirname, "src/shims/parallel.ts"),
                   },
+                  {
+                      find: "./sparse/sparse-parallel",
+                      replacement: path.resolve(__dirname, "src/shims/sparse-parallel.ts"),
+                  },
               ]
             : [],
     });
@@ -75,6 +79,20 @@ export default [
         input: "src/parallel/worker.ts",
         output: {
             file: "dist/parallel-worker.cjs",
+            format: "cjs",
+            sourcemap: true,
+            exports: "auto",
+        },
+        treeshake: {
+            preset: "recommended",
+        },
+        external: baseExternal,
+        plugins: [createAliases(), nodeResolve({ extensions }), commonjs(), createTsPlugin()],
+    },
+    {
+        input: "src/sparse/sparse-worker.ts",
+        output: {
+            file: "dist/sparse-worker.cjs",
             format: "cjs",
             sourcemap: true,
             exports: "auto",

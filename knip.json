@@ -1,6 +1,6 @@
 {
     "$schema": "https://unpkg.com/knip@latest/schema.json",
-    "entry": ["src/solver.ts", "src/parallel/worker.ts"],
+    "entry": ["src/solver.ts", "src/parallel/worker.ts", "src/sparse/sparse-worker.ts"],
     "project": ["src/**/*.ts"],
     "ignore": ["src/**/*.test.ts", "src/external/**", "src/shims/**"],
     "ignoreBinaries": ["dot"]

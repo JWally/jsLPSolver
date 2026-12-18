@@ -18,14 +18,25 @@
  *   safely fall back to the dense solver if numerical verification fails.
  */
 import type { Model as ModelDefinition, SolveResult } from "../types/solver";
-import { compileSparseLP, type SparseLP } from "./csc";
+import {
+    appendCutRowsToSparseLP,
+    compileSparseLP,
+    removeRowsFromSparseLP,
+    type SparseCutRow,
+    type SparseLP,
+} from "./csc";
 import { SparseLU } from "./lu";
 
 const BASIC = 0;
-const AT_LOWER = 1;
-const AT_UPPER = 2;
-const FIXED = 3;
-const FREE_ZERO = 4;
+export const VAR_AT_LOWER = 1;
+export const VAR_AT_UPPER = 2;
+export const VAR_FIXED = 3;
+export const VAR_FREE_ZERO = 4;
+
+const AT_LOWER = VAR_AT_LOWER;
+const AT_UPPER = VAR_AT_UPPER;
+const FIXED = VAR_FIXED;
+const FREE_ZERO = VAR_FREE_ZERO;
 
 const PRIMAL_TOL = 1e-7;
 const DUAL_TOL = 1e-7;
@@ -33,7 +44,14 @@ const PIVOT_TOL = 1e-9;
 const ZERO_TOL = 1e-14;
 const VERIFY_TOL = 1e-5;
 
-type PhaseOutcome = "optimal" | "infeasible" | "fallback";
+type PhaseOutcome = "optimal" | "infeasible" | "cutoff" | "iter_limit" | "fallback";
+
+interface DualLoopOptions {
+    cutoffScaled?: number;
+    maxLoopIters?: number;
+    noRefactor?: boolean;
+    skipExitRefactor?: boolean;
+}
 
 /** Internal state of the bounded Dual Revised Simplex engine. */
 class DualSimplexState {
@@ -373,24 +391,142 @@ class DualSimplexState {
     }
 
     /**
-     * Core Dual Revised Simplex loop (shared by Phase 1, Phase 2, and Feasibility Check).
+     * Compute a valid Lagrangian dual objective lower bound in scaled coordinates
+     * from the current reduced costs `rc` and bounds `(lower, upper)`.
+     * Returns `-Infinity` if any unbounded variable has a dual-infeasible reduced cost.
+     */
+    computeDualObjective(lower: Float64Array, upper: Float64Array, strict = false): number {
+        let obj = 0;
+        const N = this.totalVars;
+        const tol = strict ? 1e-10 : DUAL_TOL * 10;
+        for (let j = 0; j < N; j++) {
+            const st = this.varStatus[j];
+            if (st === BASIC) continue;
+            const dj = this.rc[j];
+            if (dj === 0) continue;
+            const lb = lower[j];
+            const ub = upper[j];
+            if (lb === ub) {
+                if (lb !== 0) obj += dj * lb;
+            } else if (dj > 0) {
+                if (lb > -Infinity) {
+                    if (lb !== 0) obj += dj * lb;
+                } else if (dj > tol) {
+                    return -Infinity;
+                }
+            } else {
+                if (ub < Infinity) {
+                    if (ub !== 0) obj += dj * ub;
+                } else if (dj < -tol) {
+                    return -Infinity;
+                }
+            }
+        }
+        return obj;
+    }
+
+    /**
+     * Apply a nonbasic variable value change `dx = newVal - oldVal` directly to `xBasic`
+     * via a single FTRAN (zero refactorization).
+     */
+    applyNonbasicDelta(col: number, dx: number): void {
+        if (dx === 0) return;
+        const colNnz = this.lu.ftranCol(this.lp, col, this.alphaColVal, this.alphaColIdx);
+        for (let k = 0; k < colNnz; k++) {
+            const r = this.alphaColIdx[k];
+            this.xBasic[r] -= this.alphaColVal[r] * dx;
+            this.alphaColVal[r] = 0;
+        }
+    }
+
+    /**
+     * Extract a single sparse simplex tableau row `x_{B,i} + sum_{j in N} alpha_j x_j = 0`
+     * in scaled coordinates via BTRAN + CSR pricing.
+     */
+    extractTableauRow(basicRowIdx: number): {
+        basicVar: number;
+        rhsScaled: number;
+        indices: Int32Array;
+        values: Float64Array;
+        nnz: number;
+    } | null {
+        const rhoNnz = this.lu.btranUnit(basicRowIdx, this.rhoVal, this.rhoIdx);
+        if (rhoNnz === 0) return null;
+        const pivNnz = this.computePivotRow(rhoNnz);
+        const indices = new Int32Array(pivNnz);
+        const values = new Float64Array(pivNnz);
+        for (let k = 0; k < pivNnz; k++) {
+            const j = this.alphaRowIdx[k];
+            indices[k] = j;
+            values[k] = this.alphaRow[j];
+        }
+        this.clearSparse(this.rhoVal, this.rhoIdx, rhoNnz);
+        this.clearSparse(this.alphaRow, this.alphaRowIdx, pivNnz);
+        return {
+            basicVar: this.basicVars[basicRowIdx],
+            rhsScaled: this.xBasic[basicRowIdx],
+            indices,
+            values,
+            nnz: pivNnz,
+        };
+    }
+
+    /**
+     * Core Dual Revised Simplex loop (shared by Phase 1, Phase 2, Feasibility Check,
+     * warm-started B&B nodes, and strong-branching probes).
      * Assumes the current basis is dual feasible for `(lower, upper, workCost)`.
      */
+    // eslint-disable-next-line max-params
     runDualLoop(
         lower: Float64Array,
         upper: Float64Array,
         isPhase1: boolean,
-        allowPerturb: boolean
+        allowPerturb: boolean,
+        opts?: DualLoopOptions
     ): PhaseOutcome {
         const m = this.m;
         const n = this.n;
         const lp = this.lp;
+        const cutoffScaled = opts?.cutoffScaled ?? Infinity;
+        const maxLoopIters = opts?.maxLoopIters ?? Infinity;
+        const noRefactor = opts?.noRefactor === true;
+        const skipExitRefactor = opts?.skipExitRefactor === true;
         let degenerateStreak = 0;
         let refactorRetries = 0;
+        let loopIter = 0;
 
         while (this.totalIter < this.maxIter) {
-            if ((this.totalIter & 255) === 0 && Date.now() > this.deadline) {
+            if (loopIter >= maxLoopIters) {
+                return "iter_limit";
+            }
+            if (
+                (this.totalIter & 255) === 0 &&
+                Number.isFinite(this.deadline) &&
+                Date.now() > this.deadline
+            ) {
                 return "fallback";
+            }
+
+            // Early dual objective cutoff check (monotonically non-decreasing in unperturbed dual simplex)
+            if (
+                cutoffScaled < Infinity &&
+                !isPhase1 &&
+                !this.isPerturbed &&
+                (loopIter === 0 || (loopIter & 15) === 15)
+            ) {
+                const dObj = this.computeDualObjective(lower, upper, false);
+                if (dObj >= cutoffScaled) {
+                    if (!noRefactor && this.lu.etaCount > 0) {
+                        if (!this.refactorAndRecompute(lower, upper)) return "fallback";
+                        if (this.fixBoxedDualDrift(lower, upper)) {
+                            this.recomputePrimal(lower, upper);
+                        }
+                    }
+                    const cleanObj = this.computeDualObjective(lower, upper, true);
+                    if (cleanObj >= cutoffScaled) {
+                        return "cutoff";
+                    }
+                }
             }
 
             // ---- 1. DSE Pricing: pick leaving row p maximizing violation^2 / beta_i ----
@@ -428,7 +564,7 @@ class DualSimplexState {
 
             if (leaveRow === -1) {
                 // Verify primal feasibility on fresh refactor if etas accumulated.
-                if (this.lu.etaCount > 0) {
+                if (!noRefactor && !skipExitRefactor && this.lu.etaCount > 0) {
                     if (!this.refactorAndRecompute(lower, upper)) return "fallback";
                     let stillViolated = false;
                     for (let i = 0; i < m; i++) {
@@ -455,6 +591,7 @@ class DualSimplexState {
             }
             if (rhoNorm2 < 1e-12) {
                 this.clearSparse(this.rhoVal, this.rhoIdx, rhoNnz);
+                if (noRefactor) return "iter_limit";
                 if (this.lu.etaCount > 0) {
                     if (!this.refactorAndRecompute(lower, upper)) return "fallback";
                     continue;
@@ -478,9 +615,10 @@ class DualSimplexState {
 
             if (enterVar === -1) {
                 if (this.lu.etaCount > 0 && refactorRetries < 3) {
-                    refactorRetries++;
                     this.clearSparse(this.rhoVal, this.rhoIdx, rhoNnz);
                     this.clearSparse(this.alphaRow, this.alphaRowIdx, pivNnz);
+                    if (noRefactor) return "iter_limit";
+                    refactorRetries++;
                     if (!this.refactorAndRecompute(lower, upper)) return "fallback";
                     continue;
                 }
@@ -512,6 +650,7 @@ class DualSimplexState {
                 this.clearSparse(this.rhoVal, this.rhoIdx, rhoNnz);
                 this.clearSparse(this.alphaRow, this.alphaRowIdx, pivNnz);
                 this.clearSparse(this.alphaColVal, this.alphaColIdx, colNnz);
+                if (noRefactor) return "iter_limit";
                 if (this.lu.etaCount > 0) {
                     if (!this.refactorAndRecompute(lower, upper)) return "fallback";
                     continue;
@@ -605,8 +744,10 @@ class DualSimplexState {
             this.clearSparse(this.alphaColVal, this.alphaColIdx, colNnz);
 
             this.totalIter++;
+            loopIter++;
 
             if (this.lu.shouldRefactor()) {
+                if (noRefactor) return "iter_limit";
                 if (!this.refactorAndRecompute(lower, upper)) return "fallback";
                 // Guard against drift in boxed nonbasics after refactor
                 if (this.fixBoxedDualDrift(lower, upper)) {
@@ -941,7 +1082,10 @@ class DualSimplexState {
      * Run Dual Phase 1 (boxed recession cone) to obtain a dual-feasible basis
      * or certify dual infeasibility with an improving recession ray.
      */
-    runDualPhase1():
+    runDualPhase1(
+        targetLower: Float64Array = this.lp.lower,
+        targetUpper: Float64Array = this.lp.upper
+    ):
         | { status: "dual_feasible" }
         | { status: "dual_infeasible"; ray: Float64Array }
         | { status: "fallback" } {
@@ -951,8 +1095,8 @@ class DualSimplexState {
         const p1Upper = new Float64Array(N);
 
         for (let j = 0; j < N; j++) {
-            const lb = lp.lower[j];
-            const ub = lp.upper[j];
+            const lb = targetLower[j];
+            const ub = targetUpper[j];
             const isBasic = this.varStatus[j] === BASIC;
             const dj = this.rc[j];
 
@@ -1006,8 +1150,8 @@ class DualSimplexState {
             let needCleanup = false;
             for (let j = 0; j < N; j++) {
                 if (this.varStatus[j] === BASIC) continue;
-                const lb = lp.lower[j];
-                const ub = lp.upper[j];
+                const lb = targetLower[j];
+                const ub = targetUpper[j];
                 const dj = this.rc[j];
                 if (lb > -Infinity && ub === Infinity && dj < -DUAL_TOL) {
                     p1Lower[j] = 0;
@@ -1048,7 +1192,7 @@ class DualSimplexState {
         }
 
         // Check actual dual feasibility on real bounds
-        if (this.alignAndCheckDualFeasibility(lp.lower, lp.upper)) {
+        if (this.alignAndCheckDualFeasibility(targetLower, targetUpper)) {
             return { status: "dual_feasible" };
         }
 
@@ -1521,4 +1665,791 @@ export function solveSparseModel(model: ModelDefinition, precision = 1e-8): Solv
     }
 
     return null;
+}
+
+/** Compact basis snapshot (~4*m + N bytes) for warm-starting B&B tree nodes. */
+export interface BasisSnapshot {
+    basicVars: Int32Array;
+    varStatus: Uint8Array;
+    dseWeight?: Float64Array;
+}
+
+/** Extracted sparse simplex tableau row `x_{B,i} + sum alpha_j x_j = 0` (scaled). */
+export interface TableauRow {
+    basicVar: number;
+    rhsScaled: number;
+    indices: Int32Array;
+    values: Float64Array;
+    nnz: number;
+}
+
+export type RootLPStatus = "optimal" | "infeasible" | "unbounded" | "fallback";
+export type WarmDualStatus = "optimal" | "infeasible" | "cutoff" | "iter_limit" | "fallback";
+
+/** Outcome of a capped dual-simplex strong-branching probe. */
+export interface ProbeResult {
+    status: WarmDualStatus;
+    dualBoundOrig: number;
+    iters: number;
+    isIntegerFeasible: boolean;
+    xOrig?: Float64Array;
+}
+
+/**
+ * Reusable warm-started Sparse Dual Revised Simplex session for Branch-and-Cut.
+ *
+ * Keeps the LU factorization, basis, reduced costs, and DSE weights hot across
+ * child nodes, cut rounds, and strong-branching probes.
+ */
+export class SparseSimplexSession {
+    lp: SparseLP;
+    private state: DualSimplexState;
+    workLower: Float64Array;
+    workUpper: Float64Array;
+    origWorkLower: Float64Array;
+    origWorkUpper: Float64Array;
+    totalPivots = 0;
+
+    // Reusable zero-allocation probe backup buffers
+    private probeBasicVars: Int32Array;
+    private probeVarStatus: Uint8Array;
+    private probeXBasic: Float64Array;
+    private probeDual: Float64Array;
+    private probeRc: Float64Array;
+    private probeDseWeight: Float64Array;
+
+    constructor(lp: SparseLP, deadline = Infinity) {
+        this.lp = lp;
+        const timeoutMs = Number.isFinite(deadline)
+            ? Math.max(1, deadline - Date.now())
+            : undefined;
+        this.state = new DualSimplexState(lp, timeoutMs);
+        this.state.deadline = deadline;
+
+        this.workLower = new Float64Array(lp.lower);
+        this.workUpper = new Float64Array(lp.upper);
+        this.origWorkLower = new Float64Array(lp.origLower.subarray(0, lp.n));
+        this.origWorkUpper = new Float64Array(lp.origUpper.subarray(0, lp.n));
+
+        this.probeBasicVars = new Int32Array(lp.m);
+        this.probeVarStatus = new Uint8Array(lp.totalVars);
+        this.probeXBasic = new Float64Array(lp.m);
+        this.probeDual = new Float64Array(lp.m);
+        this.probeRc = new Float64Array(lp.totalVars);
+        this.probeDseWeight = new Float64Array(lp.m);
+    }
+
+    get basicVars(): Int32Array {
+        return this.state.basicVars;
+    }
+
+    get basicRow(): Int32Array {
+        return this.state.basicRow;
+    }
+
+    get varStatus(): Uint8Array {
+        return this.state.varStatus;
+    }
+
+    get xBasic(): Float64Array {
+        return this.state.xBasic;
+    }
+
+    get etaCount(): number {
+        return this.state.lu.etaCount;
+    }
+
+    setDeadline(deadline: number): void {
+        this.state.deadline = deadline;
+    }
+
+    /** Solve the initial root LP from an all-logical basis. */
+    solveRoot(): RootLPStatus {
+        const lp = this.lp;
+        const state = this.state;
+        const prevIter = state.totalIter;
+        state.initLogicalBasis();
+
+        const initiallyDualFeasible = state.alignAndCheckDualFeasibility(
+            this.workLower,
+            this.workUpper
+        );
+        if (!initiallyDualFeasible) {
+            const p1 = state.runDualPhase1(this.workLower, this.workUpper);
+            if (p1.status === "fallback") {
+                this.totalPivots += state.totalIter - prevIter;
+                return "fallback";
+            }
+            if (p1.status === "dual_infeasible") {
+                const feas = state.runFeasibilityCheck();
+                this.totalPivots += state.totalIter - prevIter;
+                if (feas === "optimal") {
+                    return state.verifyUnboundedUnscaled(p1.ray) ? "unbounded" : "fallback";
+                }
+                if (feas === "infeasible") {
+                    return state.verifyInfeasibleUnscaled() ? "infeasible" : "fallback";
+                }
+                return "fallback";
+            }
+        }
+
+        state.recomputePrimal(this.workLower, this.workUpper);
+
+        for (let cleanAttempt = 0; cleanAttempt < 3; cleanAttempt++) {
+            const outcome = state.runDualLoop(
+                this.workLower,
+                this.workUpper,
+                false,
+                cleanAttempt === 0
+            );
+            if (outcome === "fallback" || outcome === "iter_limit") {
+                this.totalPivots += state.totalIter - prevIter;
+                return "fallback";
+            }
+            if (outcome === "infeasible") {
+                if (state.isPerturbed) {
+                    state.removePerturbation(false);
+                    if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                        this.totalPivots += state.totalIter - prevIter;
+                        return "fallback";
+                    }
+                    if (state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                        state.recomputePrimal(this.workLower, this.workUpper);
+                        continue;
+                    }
+                    this.totalPivots += state.totalIter - prevIter;
+                    return "fallback";
+                }
+                this.totalPivots += state.totalIter - prevIter;
+                return state.verifyInfeasibleUnscaled() ? "infeasible" : "fallback";
+            }
+
+            if (state.isPerturbed) {
+                state.removePerturbation(false);
+                if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                    this.totalPivots += state.totalIter - prevIter;
+                    return "fallback";
+                }
+                if (state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                    state.recomputePrimal(this.workLower, this.workUpper);
+                    continue;
+                }
+                const p1Clean = state.runDualPhase1(this.workLower, this.workUpper);
+                if (p1Clean.status === "dual_feasible") {
+                    state.recomputePrimal(this.workLower, this.workUpper);
+                    continue;
+                }
+                this.totalPivots += state.totalIter - prevIter;
+                return "fallback";
+            }
+
+            const verified = state.verifyOptimalUnscaled();
+            if (verified.ok) {
+                this.totalPivots += state.totalIter - prevIter;
+                return "optimal";
+            }
+            if (cleanAttempt === 0) {
+                if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                    this.totalPivots += state.totalIter - prevIter;
+                    return "fallback";
+                }
+                if (!state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                    this.totalPivots += state.totalIter - prevIter;
+                    return "fallback";
+                }
+                state.recomputePrimal(this.workLower, this.workUpper);
+                continue;
+            }
+            this.totalPivots += state.totalIter - prevIter;
+            return "fallback";
+        }
+        this.totalPivots += state.totalIter - prevIter;
+        return lp.m >= 0 ? "fallback" : "fallback";
+    }
+
+    /**
+     * Re-optimize from the current dual-feasible basis after bound tightenings
+     * or cut additions, skipping Phase 1 and supporting early dual objective cutoff.
+     */
+    solveWarmDual(opts?: {
+        maxIters?: number;
+        cutoffOrig?: number;
+        skipExitRefactor?: boolean;
+    }): WarmDualStatus {
+        const state = this.state;
+        const lp = this.lp;
+        const maxIters = opts?.maxIters ?? Math.max(4000, (lp.m + lp.n) * 4);
+        const cutoffScaled =
+            opts?.cutoffOrig !== undefined && Number.isFinite(opts.cutoffOrig)
+                ? opts.cutoffOrig * lp.costScale
+                : Infinity;
+        const skipExitRefactor = opts?.skipExitRefactor ?? true;
+
+        state.singularRepairs = 0;
+        const startIter = state.totalIter;
+        state.maxIter = startIter + maxIters;
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+            const outcome = state.runDualLoop(
+                this.workLower,
+                this.workUpper,
+                false,
+                attempt === 0,
+                {
+                    cutoffScaled,
+                    maxLoopIters: maxIters,
+                    skipExitRefactor,
+                }
+            );
+
+            if (outcome === "cutoff") {
+                this.totalPivots += state.totalIter - startIter;
+                return "cutoff";
+            }
+            if (outcome === "iter_limit" || outcome === "fallback") {
+                if (state.isPerturbed) {
+                    state.removePerturbation(false);
+                }
+                this.totalPivots += state.totalIter - startIter;
+                return outcome;
+            }
+            if (outcome === "infeasible") {
+                if (state.isPerturbed) {
+                    state.removePerturbation(false);
+                    if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                        this.totalPivots += state.totalIter - startIter;
+                        return "fallback";
+                    }
+                    if (state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                        state.recomputePrimal(this.workLower, this.workUpper);
+                        continue;
+                    }
+                    this.totalPivots += state.totalIter - startIter;
+                    return "fallback";
+                }
+                this.totalPivots += state.totalIter - startIter;
+                return "infeasible";
+            }
+
+            // Optimal: remove perturbation if it was activated during this node
+            if (state.isPerturbed) {
+                state.removePerturbation(false);
+                if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                    this.totalPivots += state.totalIter - startIter;
+                    return "fallback";
+                }
+                if (state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                    state.recomputePrimal(this.workLower, this.workUpper);
+                    continue;
+                }
+                const p1 = state.runDualPhase1(this.workLower, this.workUpper);
+                if (p1.status === "dual_feasible") {
+                    state.recomputePrimal(this.workLower, this.workUpper);
+                    continue;
+                }
+                this.totalPivots += state.totalIter - startIter;
+                return "fallback";
+            }
+
+            this.totalPivots += state.totalIter - startIter;
+            return "optimal";
+        }
+
+        this.totalPivots += state.totalIter - startIter;
+        return "fallback";
+    }
+
+    /** Force a clean LU refactor + primal/dual recomputation on current working bounds. */
+    cleanRefactor(): boolean {
+        const ok = this.state.refactorAndRecompute(this.workLower, this.workUpper);
+        if (!ok) return false;
+        if (!this.state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+            return false;
+        }
+        this.state.recomputePrimal(this.workLower, this.workUpper);
+        return true;
+    }
+
+    /** Capture a lightweight basis snapshot (~4*m + N bytes). */
+    snapshotBasis(includeDse = false): BasisSnapshot {
+        const snap: BasisSnapshot = {
+            basicVars: new Int32Array(this.state.basicVars),
+            varStatus: new Uint8Array(this.state.varStatus),
+        };
+        if (includeDse) {
+            snap.dseWeight = new Float64Array(this.state.dseWeight);
+        }
+        return snap;
+    }
+
+    /**
+     * Reset working bounds to root bounds + node overrides and restore a basis snapshot.
+     * If `snap` is null, keeps the currently factored dual-feasible basis (zero refactor!).
+     * Returns `"infeasible"` if overrides conflict with root bounds, `"ok"`, or `"fallback"`.
+     */
+    restoreBasisAndBounds(
+        snap: BasisSnapshot | null,
+        cols: Int32Array,
+        lbsOrig: Float64Array,
+        ubsOrig: Float64Array
+    ): "ok" | "infeasible" | "fallback" {
+        const lp = this.lp;
+        const state = this.state;
+        const n = lp.n;
+        const m = lp.m;
+
+        this.workLower.set(lp.lower);
+        this.workUpper.set(lp.upper);
+        this.origWorkLower.set(lp.origLower.subarray(0, n));
+        this.origWorkUpper.set(lp.origUpper.subarray(0, n));
+
+        for (let k = 0; k < cols.length; k++) {
+            const j = cols[k];
+            const lb = lbsOrig[k] > this.origWorkLower[j] ? lbsOrig[k] : this.origWorkLower[j];
+            const ub = ubsOrig[k] < this.origWorkUpper[j] ? ubsOrig[k] : this.origWorkUpper[j];
+            if (lb > ub + 1e-7) return "infeasible";
+            const cleanUb = lb > ub ? lb : ub;
+            this.origWorkLower[j] = lb;
+            this.origWorkUpper[j] = cleanUb;
+            const cs = lp.colScale[j];
+            this.workLower[j] = lb === -Infinity ? -Infinity : lb / cs;
+            this.workUpper[j] = cleanUb === Infinity ? Infinity : cleanUb / cs;
+        }
+
+        if (state.isPerturbed) {
+            state.removePerturbation(false);
+        }
+
+        if (snap !== null && snap.basicVars.length === m) {
+            state.basicRow.fill(-1);
+            state.basicVars.set(snap.basicVars);
+            for (let i = 0; i < m; i++) {
+                state.basicRow[state.basicVars[i]] = i;
+            }
+            state.varStatus.set(snap.varStatus);
+            if (snap.dseWeight && snap.dseWeight.length === m) {
+                state.dseWeight.set(snap.dseWeight);
+            } else {
+                state.dseWeight.fill(1);
+            }
+
+            if (!state.refactorAndRecompute(this.workLower, this.workUpper)) {
+                return "fallback";
+            }
+            if (!state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                const p1 = state.runDualPhase1(this.workLower, this.workUpper);
+                if (p1.status !== "dual_feasible") return "fallback";
+            }
+            state.recomputePrimal(this.workLower, this.workUpper);
+            return "ok";
+        }
+
+        // Reuse already-factored basis with zero refactorization!
+        if (!state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+            if (!state.refactorAndRecompute(this.workLower, this.workUpper)) return "fallback";
+            if (!state.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+                const p1 = state.runDualPhase1(this.workLower, this.workUpper);
+                if (p1.status !== "dual_feasible") return "fallback";
+            }
+        }
+        state.recomputePrimal(this.workLower, this.workUpper);
+        return "ok";
+    }
+
+    /**
+     * Tighten a single structural column's unscaled bounds in-place during a dive,
+     * preserving dual feasibility with ZERO LU refactorization (at most 1 FTRAN).
+     */
+    applyColBoundOrig(col: number, newLbOrig: number, newUbOrig: number): boolean {
+        const lb = newLbOrig > this.origWorkLower[col] ? newLbOrig : this.origWorkLower[col];
+        const ub = newUbOrig < this.origWorkUpper[col] ? newUbOrig : this.origWorkUpper[col];
+        if (lb > ub + 1e-7) return false;
+        const cleanUb = lb > ub ? lb : ub;
+        if (lb === this.origWorkLower[col] && cleanUb === this.origWorkUpper[col]) {
+            return true;
+        }
+
+        const state = this.state;
+        const cs = this.lp.colScale[col];
+        const newLbS = lb === -Infinity ? -Infinity : lb / cs;
+        const newUbS = cleanUb === Infinity ? Infinity : cleanUb / cs;
+
+        const st = state.varStatus[col];
+        if (st === BASIC) {
+            this.origWorkLower[col] = lb;
+            this.origWorkUpper[col] = cleanUb;
+            this.workLower[col] = newLbS;
+            this.workUpper[col] = newUbS;
+            return true;
+        }
+
+        const oldVal = state.nonbasicVal(col, this.workLower, this.workUpper);
+        this.origWorkLower[col] = lb;
+        this.origWorkUpper[col] = cleanUb;
+        this.workLower[col] = newLbS;
+        this.workUpper[col] = newUbS;
+
+        if (newLbS === newUbS) {
+            state.varStatus[col] = FIXED;
+        } else if (st === FREE_ZERO) {
+            if (newLbS > -Infinity && newUbS < Infinity) {
+                state.varStatus[col] = state.rc[col] >= 0 ? AT_LOWER : AT_UPPER;
+            } else if (newLbS > -Infinity) {
+                state.varStatus[col] = AT_LOWER;
+            } else if (newUbS < Infinity) {
+                state.varStatus[col] = AT_UPPER;
+            }
+        }
+
+        const newVal = state.nonbasicVal(col, this.workLower, this.workUpper);
+        const dx = newVal - oldVal;
+        if (dx !== 0) {
+            state.applyNonbasicDelta(col, dx);
+        }
+        return true;
+    }
+
+    /** Permanently tighten global root bounds for column `col` (e.g., root FBBT / RC fixing). */
+    tightenRootBoundsOrig(col: number, newLbOrig: number, newUbOrig: number): boolean {
+        const lp = this.lp;
+        const lb = newLbOrig > lp.origLower[col] ? newLbOrig : lp.origLower[col];
+        const ub = newUbOrig < lp.origUpper[col] ? newUbOrig : lp.origUpper[col];
+        if (lb > ub + 1e-7) return false;
+        const cleanUb = lb > ub ? lb : ub;
+        lp.origLower[col] = lb;
+        lp.origUpper[col] = cleanUb;
+        const cs = lp.colScale[col];
+        lp.lower[col] = lb === -Infinity ? -Infinity : lb / cs;
+        lp.upper[col] = cleanUb === Infinity ? Infinity : cleanUb / cs;
+        return this.applyColBoundOrig(col, lb, cleanUb);
+    }
+
+    /** Extract unscaled structural primal solution `x_orig[0..n-1]`. */
+    getUnscaledPrimal(out?: Float64Array): Float64Array {
+        const lp = this.lp;
+        const n = lp.n;
+        const state = this.state;
+        const xOrig = out ?? new Float64Array(n);
+        for (let j = 0; j < n; j++) {
+            const r = state.basicRow[j];
+            const xs =
+                r !== -1 ? state.xBasic[r] : state.nonbasicVal(j, this.workLower, this.workUpper);
+            let xj = xs * lp.colScale[j];
+            const lb = this.origWorkLower[j];
+            const ub = this.origWorkUpper[j];
+            if (lb > -Infinity && xj < lb && lb - xj < 1e-6 * (1 + Math.abs(lb))) xj = lb;
+            if (ub < Infinity && xj > ub && xj - ub < 1e-6 * (1 + Math.abs(ub))) xj = ub;
+            xOrig[j] = xj;
+        }
+        return xOrig;
+    }
+
+    /** Current unscaled minimization objective (excluding `lp.objOffset`). */
+    getUnscaledObjective(): number {
+        const lp = this.lp;
+        const n = lp.n;
+        const state = this.state;
+        let obj = 0;
+        for (let j = 0; j < n; j++) {
+            const c = lp.origCost[j];
+            if (c === 0) continue;
+            const r = state.basicRow[j];
+            const xs =
+                r !== -1 ? state.xBasic[r] : state.nonbasicVal(j, this.workLower, this.workUpper);
+            obj += c * xs * lp.colScale[j];
+        }
+        return obj;
+    }
+
+    /** Compute unscaled reduced costs `rcOrig[0..n-1]`. */
+    getUnscaledReducedCosts(out?: Float64Array): Float64Array {
+        const lp = this.lp;
+        const n = lp.n;
+        const rcOrig = out ?? new Float64Array(n);
+        const invCostScale = 1 / lp.costScale;
+        for (let j = 0; j < n; j++) {
+            rcOrig[j] = (this.state.rc[j] * invCostScale) / lp.colScale[j];
+        }
+        return rcOrig;
+    }
+
+    /** Extract sparse tableau row `i` via BTRAN + CSR for GMI separation. */
+    getTableauRow(basicRowIdx: number): TableauRow | null {
+        return this.state.extractTableauRow(basicRowIdx);
+    }
+
+    /**
+     * Append global cutting planes `a^T x <= rhs` to the root LP, placing each new
+     * cut's slack in the basis to preserve immediate dual feasibility.
+     */
+    addCutRows(cuts: SparseCutRow[]): boolean {
+        if (cuts.length === 0) return true;
+        const oldM = this.lp.m;
+        const oldN = this.lp.n;
+        const oldBasicVars = this.state.basicVars;
+        const oldVarStatus = this.state.varStatus;
+        const oldDse = this.state.dseWeight;
+        const deadline = this.state.deadline;
+        const prevIter = this.state.totalIter;
+
+        const newLp = appendCutRowsToSparseLP(this.lp, cuts);
+        const newM = newLp.m;
+        const newState = new DualSimplexState(newLp);
+        newState.deadline = deadline;
+        newState.totalIter = prevIter;
+
+        // Transfer basis: old basic variables in slots 0..oldM-1, new cut slacks in oldM..newM-1
+        newState.basicRow.fill(-1);
+        newState.varStatus.set(oldVarStatus);
+        for (let i = 0; i < oldM; i++) {
+            const v = oldBasicVars[i];
+            newState.basicVars[i] = v;
+            newState.basicRow[v] = i;
+            newState.dseWeight[i] = oldDse[i];
+        }
+        for (let c = 0; c < cuts.length; c++) {
+            const slot = oldM + c;
+            const slackVar = oldN + slot;
+            newState.basicVars[slot] = slackVar;
+            newState.basicRow[slackVar] = slot;
+            newState.varStatus[slackVar] = BASIC;
+            newState.dseWeight[slot] = 1;
+        }
+
+        this.lp = newLp;
+        this.state = newState;
+        this.workLower = new Float64Array(newLp.lower);
+        this.workUpper = new Float64Array(newLp.upper);
+        this.origWorkLower = new Float64Array(newLp.origLower.subarray(0, oldN));
+        this.origWorkUpper = new Float64Array(newLp.origUpper.subarray(0, oldN));
+        this.resizeProbeBuffers(newM, newLp.totalVars);
+
+        if (!newState.refactorAndRecompute(this.workLower, this.workUpper)) {
+            return false;
+        }
+        if (!newState.alignAndCheckDualFeasibility(this.workLower, this.workUpper)) {
+            const p1 = newState.runDualPhase1(this.workLower, this.workUpper);
+            if (p1.status !== "dual_feasible") return false;
+            newState.recomputePrimal(this.workLower, this.workUpper);
+        }
+        return true;
+    }
+
+    /**
+     * Remove inactive cut rows (`i >= origRowCount`) whose slack is BASIC with
+     * strictly positive slack, preserving dual feasibility identically.
+     */
+    purgeInactiveCuts(origRowCount: number, slackTol = 1e-5): number {
+        const lp = this.lp;
+        const oldM = lp.m;
+        const n = lp.n;
+        if (oldM <= origRowCount) return 0;
+
+        const state = this.state;
+        const keepMask = new Uint8Array(oldM).fill(1);
+        let removed = 0;
+        for (let i = origRowCount; i < oldM; i++) {
+            const lv = n + i;
+            const slot = state.basicRow[lv];
+            if (slot !== -1) {
+                const slack = this.workUpper[lv] - state.xBasic[slot];
+                if (slack > slackTol) {
+                    keepMask[i] = 0;
+                    removed++;
+                }
+            }
+        }
+        if (removed === 0) return 0;
+
+        const { lp: newLp, oldToNewRow } = removeRowsFromSparseLP(lp, keepMask);
+        const newM = newLp.m;
+        const newState = new DualSimplexState(newLp);
+        newState.deadline = state.deadline;
+        newState.totalIter = state.totalIter;
+
+        // Remap surviving basic variables and nonbasic statuses
+        newState.basicRow.fill(-1);
+        for (let j = 0; j < n; j++) {
+            newState.varStatus[j] = state.varStatus[j];
+        }
+        for (let i = 0; i < oldM; i++) {
+            const nr = oldToNewRow[i];
+            if (nr !== -1) {
+                newState.varStatus[n + nr] = state.varStatus[n + i];
+            }
+        }
+
+        let newSlot = 0;
+        for (let slot = 0; slot < oldM; slot++) {
+            const v = state.basicVars[slot];
+            if (v >= n) {
+                const oldRow = v - n;
+                const nr = oldToNewRow[oldRow];
+                if (nr === -1) continue; // dropped basic slack!
+                const nv = n + nr;
+                newState.basicVars[newSlot] = nv;
+                newState.basicRow[nv] = newSlot;
+                newState.varStatus[nv] = BASIC;
+                newState.dseWeight[newSlot] = state.dseWeight[slot];
+                newSlot++;
+            } else {
+                newState.basicVars[newSlot] = v;
+                newState.basicRow[v] = newSlot;
+                newState.varStatus[v] = BASIC;
+                newState.dseWeight[newSlot] = state.dseWeight[slot];
+                newSlot++;
+            }
+        }
+
+        if (newSlot !== newM) return 0;
+
+        this.lp = newLp;
+        this.state = newState;
+        this.workLower = new Float64Array(newLp.lower);
+        this.workUpper = new Float64Array(newLp.upper);
+        this.origWorkLower = new Float64Array(newLp.origLower.subarray(0, n));
+        this.origWorkUpper = new Float64Array(newLp.origUpper.subarray(0, n));
+        this.resizeProbeBuffers(newM, newLp.totalVars);
+
+        if (!newState.refactorAndRecompute(this.workLower, this.workUpper)) {
+            return 0;
+        }
+        newState.alignAndCheckDualFeasibility(this.workLower, this.workUpper);
+        newState.recomputePrimal(this.workLower, this.workUpper);
+        return removed;
+    }
+
+    /**
+     * Perform a fast capped dual-simplex probe for strong branching with ZERO
+     * LU refactorization on restore (via append-only PFI eta rollback).
+     */
+    // eslint-disable-next-line max-params
+    probeBound(
+        col: number,
+        newLbOrig: number,
+        newUbOrig: number,
+        maxIters: number,
+        cutoffOrig: number,
+        parentObjOrig: number
+    ): ProbeResult {
+        const state = this.state;
+        const lp = this.lp;
+        const m = lp.m;
+
+        // If too many etas are already accumulated, do one clean refactor before probing
+        // so probes have plenty of headroom without hitting shouldRefactor immediately.
+        if (state.lu.etaCount > Math.floor(Math.min(100, Math.max(40, Math.floor(m / 4))) * 0.5)) {
+            if (!this.cleanRefactor()) {
+                return {
+                    status: "fallback",
+                    dualBoundOrig: parentObjOrig,
+                    iters: 0,
+                    isIntegerFeasible: false,
+                };
+            }
+        }
+
+        const etaCp = state.lu.getEtaCheckpoint();
+        this.probeBasicVars.set(state.basicVars);
+        this.probeVarStatus.set(state.varStatus);
+        this.probeXBasic.set(state.xBasic);
+        this.probeDual.set(state.dual);
+        this.probeRc.set(state.rc);
+        this.probeDseWeight.set(state.dseWeight);
+
+        const oldOrigLb = this.origWorkLower[col];
+        const oldOrigUb = this.origWorkUpper[col];
+        const oldScaledLb = this.workLower[col];
+        const oldScaledUb = this.workUpper[col];
+
+        const startIter = state.totalIter;
+        let status: WarmDualStatus = "optimal";
+        let dualBoundOrig = parentObjOrig;
+        let isIntegerFeasible = false;
+        let xOrig: Float64Array | undefined;
+
+        if (!this.applyColBoundOrig(col, newLbOrig, newUbOrig)) {
+            status = "infeasible";
+            dualBoundOrig = Infinity;
+        } else {
+            state.maxIter = startIter + maxIters + 1;
+            const cutoffScaled = Number.isFinite(cutoffOrig) ? cutoffOrig * lp.costScale : Infinity;
+            const outcome = state.runDualLoop(this.workLower, this.workUpper, false, false, {
+                cutoffScaled,
+                maxLoopIters: maxIters,
+                noRefactor: true,
+                skipExitRefactor: true,
+            });
+            status = outcome;
+
+            if (outcome === "infeasible") {
+                dualBoundOrig = Infinity;
+            } else if (outcome === "cutoff") {
+                dualBoundOrig = cutoffOrig;
+            } else if (outcome === "optimal") {
+                dualBoundOrig = this.getUnscaledObjective();
+                const intVars = lp.intVars;
+                if (intVars) {
+                    let allInt = true;
+                    for (let k = 0; k < intVars.length; k++) {
+                        const j = intVars[k];
+                        const r = state.basicRow[j];
+                        const xs =
+                            r !== -1
+                                ? state.xBasic[r]
+                                : state.nonbasicVal(j, this.workLower, this.workUpper);
+                        const xj = xs * lp.colScale[j];
+                        if (Math.abs(xj - Math.round(xj)) > 1e-5) {
+                            allInt = false;
+                            break;
+                        }
+                    }
+                    if (allInt) {
+                        isIntegerFeasible = true;
+                        xOrig = this.getUnscaledPrimal();
+                    }
+                }
+            } else {
+                const dObj = state.computeDualObjective(this.workLower, this.workUpper, false);
+                if (dObj > -Infinity) {
+                    const est = dObj / lp.costScale;
+                    if (est > dualBoundOrig) dualBoundOrig = est;
+                }
+            }
+        }
+
+        const iters = state.totalIter - startIter;
+        this.totalPivots += iters;
+
+        // Instant zero-refactor rollback!
+        this.origWorkLower[col] = oldOrigLb;
+        this.origWorkUpper[col] = oldOrigUb;
+        this.workLower[col] = oldScaledLb;
+        this.workUpper[col] = oldScaledUb;
+
+        for (let i = 0; i < m; i++) {
+            state.basicRow[state.basicVars[i]] = -1;
+        }
+        state.basicVars.set(this.probeBasicVars);
+        for (let i = 0; i < m; i++) {
+            state.basicRow[state.basicVars[i]] = i;
+        }
+        state.varStatus.set(this.probeVarStatus);
+        state.xBasic.set(this.probeXBasic);
+        state.dual.set(this.probeDual);
+        state.rc.set(this.probeRc);
+        state.dseWeight.set(this.probeDseWeight);
+        state.lu.rollbackEtas(etaCp.etaCount, etaCp.etaNnz);
+
+        return { status, dualBoundOrig, iters, isIntegerFeasible, xOrig };
+    }
+
+    private resizeProbeBuffers(m: number, totalVars: number): void {
+        this.probeBasicVars = new Int32Array(m);
+        this.probeVarStatus = new Uint8Array(totalVars);
+        this.probeXBasic = new Float64Array(m);
+        this.probeDual = new Float64Array(m);
+        this.probeRc = new Float64Array(totalVars);
+        this.probeDseWeight = new Float64Array(m);
+    }
 }
