@@ -17,7 +17,9 @@
  *   tightens. The classic case is a big-M row x - M y <= 0 with x <= u:
  *   M shrinks to u.
  *
- * It works on internal tableau rows only, so the user's model is untouched.
+ * Uses a single-pass CSR sparsity index over the fresh tableau rows so all
+ * propagation and tightening passes touch only non-zero entries (bit-identical
+ * to dense sweeps, orders of magnitude faster on sparse tableaus).
  */
 import type Tableau from "./tableau";
 import { lowerBoundOf, rangeOf, setVariableBounds, upperBoundOf } from "./bounds";
@@ -52,47 +54,88 @@ export function presolveRootTableau(tableau: Tableau): RootPresolveResult {
     if (!model) return result;
     const width = tableau.width;
     const height = tableau.height;
-    for (const variable of model.variables) {
-        if (tableau.colByVarIndex[variable.index] === -1) return result; // not fresh
+    const colByVarIndex = tableau.colByVarIndex;
+    const modelVariables = model.variables;
+    for (let i = 0; i < modelVariables.length; i++) {
+        if (colByVarIndex[modelVariables[i].index] === -1) return result; // not fresh
     }
 
+    const varIndexByCol = tableau.varIndexByCol;
+    const varIndexByRow = tableau.varIndexByRow;
+    const variablesPerIndex = tableau.variablesPerIndex;
+    const unrestrictedVars = tableau.unrestrictedVars;
+    const boundOffset = tableau.boundOffset;
+    const matrix = tableau.matrix;
+
     const isInteger = new Uint8Array(width);
+    const isFreeCol = new Uint8Array(width);
+    let hasFreeCols = false;
     for (let c = 1; c < width; c++) {
-        const v = tableau.varIndexByCol[c];
-        const offset = v < tableau.boundOffset.length ? tableau.boundOffset[v] : 0;
-        if (tableau.variablesPerIndex[v]?.isInteger === true && Number.isInteger(offset)) {
+        const v = varIndexByCol[c];
+        const offset = v < boundOffset.length ? boundOffset[v] : 0;
+        if (variablesPerIndex[v]?.isInteger === true && Number.isInteger(offset)) {
             isInteger[c] = 1;
         }
-    }
-    // Rows touching a free column are skipped: the reasoning assumes every
-    // nonbasic stored variable is >= 0.
-    const freeColumns: number[] = [];
-    for (let c = 1; c < width; c++) {
-        if (tableau.unrestrictedVars[tableau.varIndexByCol[c]] === true) freeColumns.push(c);
-    }
-    // Implied upper bounds (stored-variable space) of continuous columns.
-    // They are only used here, to propagate and to tighten coefficients:
-    // making them explicit bounds changed nothing in the feasible set but
-    // gave the simplex redundant bounded columns (Vendor Selection: 1600
-    // y <= 1 implied by assignment rows, 3x slower).
-    const implied = new Float64Array(width).fill(Infinity);
-    const usableRow = (r: number): boolean => {
-        const v = tableau.varIndexByRow[r];
-        if (tableau.unrestrictedVars[v] === true || rangeOf(tableau, v) !== Infinity) return false;
-        const rowOffset = r * width;
-        for (let i = 0; i < freeColumns.length; i++) {
-            if (tableau.matrix[rowOffset + freeColumns[i]] !== 0) return false;
+        if (unrestrictedVars[v] === true) {
+            isFreeCol[c] = 1;
+            hasFreeCols = true;
         }
-        return true;
-    };
+    }
+
+    // Build a compact CSR index of non-zero entries for all usable rows in one
+    // pass. Neither setVariableBounds nor tightenRowCoefficients introduces new
+    // non-zeros, so this sparsity structure stays exact across all passes.
+    const rowStart = new Int32Array(height + 1);
+    const usable = new Uint8Array(height);
+    let rowCols = new Int32Array(Math.max(width * 4, 256));
+    let nnz = 0;
+
+    for (let r = 1; r < height; r++) {
+        rowStart[r] = nnz;
+        const rv = varIndexByRow[r];
+        if (unrestrictedVars[rv] === true || rangeOf(tableau, rv) !== Infinity) continue;
+        const rowOffset = r * width;
+        const start = nnz;
+        let touchesFree = false;
+        for (let c = 1; c < width; c++) {
+            const a = matrix[rowOffset + c];
+            if (a === 0) continue;
+            if (hasFreeCols && isFreeCol[c]) {
+                touchesFree = true;
+                break;
+            }
+            if (a >= MIN_COEFFICIENT || a <= -MIN_COEFFICIENT) {
+                if (nnz === rowCols.length) {
+                    const next = new Int32Array(rowCols.length * 2);
+                    next.set(rowCols);
+                    rowCols = next;
+                }
+                rowCols[nnz++] = c;
+            }
+        }
+        if (touchesFree) {
+            nnz = start;
+        } else if (nnz > start) {
+            usable[r] = 1;
+        }
+    }
+    rowStart[height] = nnz;
+
+    // Implied upper bounds (stored-variable space) of continuous columns.
+    const implied = new Float64Array(width).fill(Infinity);
 
     for (let pass = 0; pass < MAX_PASSES; pass++) {
         let changed = false;
         for (let r = 1; r < height && result.feasible; r++) {
-            if (!usableRow(r)) continue;
+            if (!usable[r]) continue;
+            const start = rowStart[r];
+            const end = rowStart[r + 1];
             // Each call applies at most one bound (the row's data then changes).
             for (let k = 0; k < MAX_CHANGES_PER_ROW; k++) {
-                if (!propagateRow(tableau, r, isInteger, implied, result) || !result.feasible) {
+                if (
+                    !propagateRow(tableau, r, rowCols, start, end, isInteger, implied, result) ||
+                    !result.feasible
+                ) {
                     break;
                 }
                 changed = true;
@@ -103,16 +146,28 @@ export function presolveRootTableau(tableau: Tableau): RootPresolveResult {
     if (!result.feasible) return result;
 
     for (let r = 1; r < height; r++) {
-        if (!usableRow(r)) continue;
-        tightenRowCoefficients(tableau, r, isInteger, implied, result);
+        if (!usable[r]) continue;
+        tightenRowCoefficients(
+            tableau,
+            r,
+            rowCols,
+            rowStart[r],
+            rowStart[r + 1],
+            isInteger,
+            implied,
+            result
+        );
     }
     return result;
 }
 
-/** One propagation sweep over row r; returns whether any bound moved. */
+/** One propagation sweep over sparse row r; returns whether any bound moved. */
 function propagateRow(
     tableau: Tableau,
     r: number,
+    rowCols: Int32Array,
+    start: number,
+    end: number,
     isInteger: Uint8Array,
     implied: Float64Array,
     result: RootPresolveResult
@@ -120,25 +175,36 @@ function propagateRow(
     const width = tableau.width;
     const matrix = tableau.matrix;
     const rowOffset = r * width;
+    const varIndexByCol = tableau.varIndexByCol;
+    const boundRange = tableau.boundRange;
+    const nRanges = boundRange.length;
 
     // Minimum activity over s in [0, range]: only negative coefficients count.
     let minActivity = 0;
     let infinite = 0;
-    for (let c = 1; c < width; c++) {
+    for (let idx = start; idx < end; idx++) {
+        const c = rowCols[idx];
         const a = matrix[rowOffset + c];
         if (a >= -MIN_COEFFICIENT) continue;
-        const range = Math.min(rangeOf(tableau, tableau.varIndexByCol[c]), implied[c]);
-        if (range === Infinity || range > HUGE) infinite++;
-        else minActivity += a * range;
+        const v = varIndexByCol[c];
+        const br = v < nRanges ? boundRange[v] : Infinity;
+        const range = br < implied[c] ? br : implied[c];
+        if (range === Infinity || range > HUGE) {
+            infinite++;
+            if (infinite > 1) return false;
+        } else {
+            minActivity += a * range;
+        }
     }
-    if (infinite > 1) return false;
 
     let changed = false;
-    for (let c = 1; c < width; c++) {
+    for (let idx = start; idx < end; idx++) {
+        const c = rowCols[idx];
         const a = matrix[rowOffset + c];
         if (a < MIN_COEFFICIENT && a > -MIN_COEFFICIENT) continue;
-        const v = tableau.varIndexByCol[c];
-        const range = Math.min(rangeOf(tableau, v), implied[c]);
+        const v = varIndexByCol[c];
+        const br = v < nRanges ? boundRange[v] : Infinity;
+        const range = br < implied[c] ? br : implied[c];
         const ownInfinite = a < 0 && (range === Infinity || range > HUGE);
         if (infinite - (ownInfinite ? 1 : 0) > 0) continue;
         const rest = minActivity - (a < 0 && !ownInfinite ? a * range : 0);
@@ -190,10 +256,13 @@ function propagateRow(
     return changed;
 }
 
-/** Shrink big-M coefficients of binary columns in row r (one per pass, rows recomputed). */
+/** Shrink big-M coefficients of binary columns in sparse row r (one per pass). */
 function tightenRowCoefficients(
     tableau: Tableau,
     r: number,
+    rowCols: Int32Array,
+    start: number,
+    end: number,
     isInteger: Uint8Array,
     implied: Float64Array,
     result: RootPresolveResult
@@ -201,22 +270,32 @@ function tightenRowCoefficients(
     const width = tableau.width;
     const matrix = tableau.matrix;
     const rowOffset = r * width;
-    for (let round = 0; round < width; round++) {
+    const varIndexByCol = tableau.varIndexByCol;
+    const boundRange = tableau.boundRange;
+    const nRanges = boundRange.length;
+    const rowLen = end - start;
+
+    for (let round = 0; round < rowLen; round++) {
         // Maximum activity over s in [0, range]: only positive coefficients count.
         let maxActivity = 0;
-        for (let c = 1; c < width; c++) {
+        for (let idx = start; idx < end; idx++) {
+            const c = rowCols[idx];
             const a = matrix[rowOffset + c];
             if (a <= MIN_COEFFICIENT) continue;
-            const range = Math.min(rangeOf(tableau, tableau.varIndexByCol[c]), implied[c]);
+            const v = varIndexByCol[c];
+            const br = v < nRanges ? boundRange[v] : Infinity;
+            const range = br < implied[c] ? br : implied[c];
             if (range === Infinity || range > HUGE) return;
             maxActivity += a * range;
         }
         const b = matrix[rowOffset];
         let applied = false;
-        for (let c = 1; c < width && !applied; c++) {
+        for (let idx = start; idx < end && !applied; idx++) {
+            const c = rowCols[idx];
             const a = matrix[rowOffset + c];
             if (!isInteger[c] || (a < MIN_COEFFICIENT && a > -MIN_COEFFICIENT)) continue;
-            if (rangeOf(tableau, tableau.varIndexByCol[c]) !== 1) continue;
+            const v = varIndexByCol[c];
+            if ((v < nRanges ? boundRange[v] : Infinity) !== 1) continue;
             const tol = 1e-9 * Math.max(1, Math.abs(b));
             if (a > 0) {
                 const rest = maxActivity - a;
