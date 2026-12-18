@@ -34,9 +34,19 @@ const createAliases = (useShim = false) =>
                       find: "./external/main",
                       replacement: path.resolve(__dirname, "src/shims/external.ts"),
                   },
+                  {
+                      find: "./parallel/parallel-solve",
+                      replacement: path.resolve(__dirname, "src/shims/parallel.ts"),
+                  },
               ]
             : [],
     });
+
+const esmDirBanner = [
+    'import { fileURLToPath as __lpFileURLToPath } from "node:url";',
+    'import { dirname as __lpDirname } from "node:path";',
+    "const __lpModuleDir = __lpDirname(__lpFileURLToPath(import.meta.url));",
+].join(" ");
 
 export default [
     {
@@ -52,8 +62,23 @@ export default [
                 file: "dist/index.mjs",
                 format: "esm",
                 sourcemap: true,
+                banner: esmDirBanner,
             },
         ],
+        treeshake: {
+            preset: "recommended",
+        },
+        external: baseExternal,
+        plugins: [createAliases(), nodeResolve({ extensions }), commonjs(), createTsPlugin()],
+    },
+    {
+        input: "src/parallel/worker.ts",
+        output: {
+            file: "dist/parallel-worker.cjs",
+            format: "cjs",
+            sourcemap: true,
+            exports: "auto",
+        },
         treeshake: {
             preset: "recommended",
         },
