@@ -19,6 +19,8 @@ import ReformatLP from "./external/lpsolve/reformat";
 import { createBranchAndCutService } from "./tableau/branch-and-cut";
 import { createEnhancedBranchAndCutService } from "./tableau/enhanced-branch-and-cut";
 import { createIncrementalBranchAndCutService } from "./tableau/incremental-branch-and-cut";
+import { isSparseEligible, shouldUseSparseAuto } from "./sparse/csc";
+import { solveSparseModel } from "./sparse/revised-simplex";
 import type { Model as ModelDefinition, SolveResult } from "./types/solver";
 
 // Global environment declarations for UMD compatibility
@@ -138,6 +140,22 @@ class Solver {
         // Handle external solver delegation
         if ((model as ModelDefinition).external) {
             return this.solveWithExternalSolver(model as ModelDefinition);
+        }
+
+        // Route eligible pure JSON LPs to the sparse revised dual simplex engine
+        if (!(model instanceof Model) && !full) {
+            const jsonModel = model as ModelDefinition;
+            const engine = jsonModel.options?.engine ?? "auto";
+            if (
+                (engine === "sparse" && isSparseEligible(jsonModel)) ||
+                (engine === "auto" && shouldUseSparseAuto(jsonModel))
+            ) {
+                const sparseResult = solveSparseModel(jsonModel, precision);
+                if (sparseResult !== null) {
+                    this.lastSolvedModel = null;
+                    return sparseResult;
+                }
+            }
         }
 
         // Solve with internal solver

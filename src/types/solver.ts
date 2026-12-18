@@ -56,6 +56,8 @@ export interface SolveOptions {
     presolve?: boolean;
     /** Use incremental state management for branch-and-bound (experimental; stores checkpoints to avoid full restores). */
     useIncremental?: boolean;
+    /** LP solver engine selection: "auto" (default), "dense" (dense tableau), or "sparse" (sparse revised dual simplex). */
+    engine?: "auto" | "dense" | "sparse";
 }
 
 /**
