@@ -19,6 +19,7 @@ const IDLE_IDX = 1;
 const LOCK_IDX = 2;
 const SEQ_IDX = 3;
 const BEST_FLOAT_IDX = 2;
+const QUEUED_IDX = 6;
 
 /** Views onto the shared coordination buffer. */
 export interface SharedState {
@@ -36,6 +37,7 @@ export function createSharedState(initialBest = Infinity): SharedState {
     ctrl[IDLE_IDX] = 0;
     ctrl[LOCK_IDX] = 0;
     ctrl[SEQ_IDX] = 0;
+    ctrl[QUEUED_IDX] = 0;
     floats[BEST_FLOAT_IDX] = initialBest;
     return { buffer, ctrl, floats };
 }
@@ -109,4 +111,14 @@ export function getIdleWorkers(state: SharedState): number {
 /** Update the starving idle worker count from the coordinator. */
 export function setIdleWorkers(state: SharedState, count: number): void {
     Atomics.store(state.ctrl, IDLE_IDX, count);
+}
+
+/** Read how many unexplored frontier nodes are currently queued on the coordinator. */
+export function getQueuedWork(state: SharedState): number {
+    return Atomics.load(state.ctrl, QUEUED_IDX);
+}
+
+/** Update the coordinator's open frontier queue size. */
+export function setQueuedWork(state: SharedState, count: number): void {
+    Atomics.store(state.ctrl, QUEUED_IDX, count);
 }

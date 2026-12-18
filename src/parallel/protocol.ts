@@ -166,6 +166,7 @@ export interface ParallelContext {
     shouldStop?: () => boolean;
     requestStop?: () => void;
     getIdleWorkers?: () => number;
+    getQueuedWork?: () => number;
     onIncumbent?: (evaluation: number, snapshot: NodeSnapshot) => void;
     onDonate?: (nodes: WorkNode[]) => void;
     workerStopped?: boolean;

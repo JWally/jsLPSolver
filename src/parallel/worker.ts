@@ -13,6 +13,7 @@ import { Pseudocosts } from "../tableau/pseudocosts";
 import {
     attachSharedState,
     getIdleWorkers,
+    getQueuedWork,
     isStopped,
     readSharedBest,
     requestStop,
@@ -120,6 +121,7 @@ function runTask(port: MessagePort, state: WorkerState, taskId: number, node: Wo
         shouldStop: () => isStopped(shared),
         requestStop: () => requestStop(shared),
         getIdleWorkers: () => getIdleWorkers(shared),
+        getQueuedWork: () => getQueuedWork(shared),
         onIncumbent,
         onDonate,
         workerStopped: false,

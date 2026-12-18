@@ -77,9 +77,33 @@ export interface PoolInitPayload {
     terminalTime: number;
 }
 
+const MAX_CACHED_WORKERS = 8;
+const IDLE_WORKER_TTL_MS = 10_000;
+const idleWorkers: Worker[] = [];
+let idleReapTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleIdleReaper(): void {
+    if (idleReapTimer !== null) {
+        clearTimeout(idleReapTimer);
+    }
+    if (idleWorkers.length === 0) {
+        idleReapTimer = null;
+        return;
+    }
+    idleReapTimer = setTimeout(() => {
+        idleReapTimer = null;
+        while (idleWorkers.length > 0) {
+            const w = idleWorkers.pop()!;
+            void w.terminate();
+        }
+    }, IDLE_WORKER_TTL_MS);
+    idleReapTimer.unref();
+}
+
 /** Manages a fixed-size pool of B&B worker threads for a single solve. */
 export class WorkerPool {
     private readonly workers: Worker[] = [];
+    private readonly cleanups: Array<() => void> = [];
     private terminated = false;
 
     constructor(
@@ -88,19 +112,34 @@ export class WorkerPool {
     ) {
         const spec = resolveWorkerSpec();
         for (let i = 0; i < size; i++) {
-            const worker = new Worker(spec.scriptPath, { execArgv: spec.execArgv });
-            worker.on("message", (msg: WorkerToMainMessage) => {
+            const reused = idleWorkers.pop();
+            const worker =
+                reused !== undefined
+                    ? reused
+                    : new Worker(spec.scriptPath, { execArgv: spec.execArgv });
+            worker.ref();
+
+            const onMsg = (msg: WorkerToMainMessage): void => {
                 callbacks.onMessage(i, msg);
-            });
-            worker.on("error", (err: Error) => {
+            };
+            const onErr = (err: Error): void => {
                 callbacks.onError(err);
-            });
-            worker.on("exit", (code: number) => {
+            };
+            const onExit = (code: number): void => {
                 if (!this.terminated && code !== 0) {
                     callbacks.onError(new Error(`Parallel worker ${i} exited with code ${code}`));
                 }
-            });
+            };
+            worker.on("message", onMsg);
+            worker.on("error", onErr);
+            worker.on("exit", onExit);
+
             this.workers.push(worker);
+            this.cleanups.push(() => {
+                worker.off("message", onMsg);
+                worker.off("error", onErr);
+                worker.off("exit", onExit);
+            });
         }
     }
 
@@ -130,19 +169,42 @@ export class WorkerPool {
         this.workers[workerIndex].postMessage(msg);
     }
 
-    /** Gracefully shut down and terminate all workers, guaranteeing no lingering handles. */
-    async terminate(): Promise<void> {
+    /**
+     * Release workers after a solve completes.
+     *
+     * @param recycle - When true (clean completion with all tasks idle), return
+     *   workers to the unref'd warm cache so subsequent solves skip thread spawn
+     *   and V8 JIT warmup while still allowing clean process exit.
+     */
+    async terminate(recycle = false): Promise<void> {
         if (this.terminated) return;
         this.terminated = true;
-        const stopPromises = this.workers.map((w) => {
-            try {
-                w.postMessage({ type: "shutdown" } satisfies MainToWorkerMessage);
-            } catch {
-                // Ignore if already closed.
+        for (let i = 0; i < this.cleanups.length; i++) {
+            this.cleanups[i]();
+        }
+        this.cleanups.length = 0;
+
+        const stopPromises: Array<Promise<number>> = [];
+        for (let i = 0; i < this.workers.length; i++) {
+            const w = this.workers[i];
+            if (recycle && idleWorkers.length < MAX_CACHED_WORKERS) {
+                w.unref();
+                idleWorkers.push(w);
+            } else {
+                try {
+                    w.postMessage({ type: "shutdown" } satisfies MainToWorkerMessage);
+                } catch {
+                    // Ignore if already closed.
+                }
+                stopPromises.push(w.terminate());
             }
-            return w.terminate();
-        });
-        await Promise.allSettled(stopPromises);
+        }
         this.workers.length = 0;
+        if (recycle) {
+            scheduleIdleReaper();
+        }
+        if (stopPromises.length > 0) {
+            await Promise.allSettled(stopPromises);
+        }
     }
 }
