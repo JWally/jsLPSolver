@@ -215,7 +215,7 @@ function to_JSON(input) {
  * Convert a JSON model definition to LP format text.
  *
  * Generates the objective line, constraint lines (with proper <=, >=, = operators),
- * integer variable declarations, and unrestricted variable declarations.
+ * integer/binary variable declarations, and unrestricted variable declarations.
  *
  * @param {object} model - The JSON model definition.
  * @returns {string} LP format text suitable for lp_solve.
@@ -230,6 +230,7 @@ function from_JSON(model) {
     var output = "",
         ary = [],
         norm = 1,
+        row = 0,
         lookup = {
             max: "<=",
             min: ">=",
@@ -264,6 +265,10 @@ function from_JSON(model) {
     for (var xx in model.constraints) {
         for (var y in model.constraints[xx]) {
             if (typeof lookup[y] !== "undefined") {
+                // Label every row: lp_solve reads an unlabelled
+                // single-variable row as a bound, which a later
+                // bin/int declaration would then reset.
+                output += "R" + ++row + ":";
                 for (var z in model.variables) {
                     // Does our Constraint exist here?
                     if (typeof model.variables[z][xx] !== "undefined") {
@@ -282,7 +287,17 @@ function from_JSON(model) {
     if (model.ints) {
         output += "\n\n";
         for (var xxx in model.ints) {
+            if (!model.ints[xxx]) continue;
             output += "int " + xxx.replace(rxClean, "_") + ";\n";
+        }
+    }
+
+    // Are there any binaries?
+    if (model.binaries) {
+        output += "\n\n";
+        for (var xxxxx in model.binaries) {
+            if (!model.binaries[xxxxx]) continue;
+            output += "bin " + xxxxx.replace(rxClean, "_") + ";\n";
         }
     }
 
@@ -290,6 +305,7 @@ function from_JSON(model) {
     if (model.unrestricted) {
         output += "\n\n";
         for (var xxxx in model.unrestricted) {
+            if (!model.unrestricted[xxxx]) continue;
             output += "unrestricted " + xxxx.replace(rxClean, "_") + ";\n";
         }
     }
