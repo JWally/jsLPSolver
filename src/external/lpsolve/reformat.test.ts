@@ -67,4 +67,21 @@ describe("reformat (JSON -> LP text)", () => {
         }) as string;
         expect(output).not.toContain("bin ");
     });
+
+    it("labels constraint rows so lp_solve keeps single-variable rows", () => {
+        // An unlabelled "1 x <= 0;" row is read by lp_solve as a bound,
+        // and the following "bin x;" would reset it to 0..1.
+        const output = reformat({
+            optimize: "o",
+            opType: "max",
+            constraints: { off: { max: 0 } },
+            variables: { x: { o: 1, off: 1 } },
+            binaries: { x: 1 },
+        }) as string;
+        expect(output).toContain("R1: 1 x <= 0;");
+        expect(output).toContain("bin x;");
+        const model = reformat(output);
+        expect(model.binaries).toEqual({ x: 1 });
+        expect(Object.values(model.constraints)).toEqual([{ max: 0 }]);
+    });
 });

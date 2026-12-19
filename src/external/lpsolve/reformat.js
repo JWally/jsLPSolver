@@ -230,6 +230,7 @@ function from_JSON(model) {
     var output = "",
         ary = [],
         norm = 1,
+        row = 0,
         lookup = {
             max: "<=",
             min: ">=",
@@ -264,6 +265,10 @@ function from_JSON(model) {
     for (var xx in model.constraints) {
         for (var y in model.constraints[xx]) {
             if (typeof lookup[y] !== "undefined") {
+                // Label every row: lp_solve reads an unlabelled
+                // single-variable row as a bound, which a later
+                // bin/int declaration would then reset.
+                output += "R" + ++row + ":";
                 for (var z in model.variables) {
                     // Does our Constraint exist here?
                     if (typeof model.variables[z][xx] !== "undefined") {
