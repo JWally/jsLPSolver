@@ -7,11 +7,12 @@
 
 ## Features
 
-- **Linear Programming (LP)**: Solve continuous optimization problems using the simplex algorithm
-- **Mixed-Integer Programming (MIP)**: Handle integer and binary variables via branch-and-cut
+- **Linear Programming (LP)**: Dual-engine solver combining a WebAssembly SIMD dense tableau for small/medium models with a pure-TypeScript Sparse Revised Dual Simplex (LU + Dual Steepest-Edge + BFRT) for large sparse models
+- **Mixed-Integer Programming (MIP)**: Warm-started dense and sparse branch-and-cut with presolve, binary probing, GMI / c-MIR / lifted mixed-binary & integer cover cuts, and primal heuristics (Feasibility Pump, Fractional Diving, RINS)
+- **Multi-Core Parallel B&B (`SolveAsync`)**: Exploit multiple CPU cores in Node.js via `worker_threads`, lock-free `SharedArrayBuffer` incumbent sharing, and dynamic work-stealing (with transparent browser fallback)
 - **Multi-Objective Optimization**: Find compromise solutions across multiple objectives
 - **JSON Model Format**: Define problems as simple JavaScript objects
-- **Zero Dependencies**: Pure JavaScript/TypeScript with no external solver required (a small embedded WebAssembly SIMD kernel speeds up pivots where available, with a JS fallback)
+- **Zero Dependencies**: Pure JavaScript/TypeScript with no external solver required (an embedded WebAssembly SIMD kernel speeds up dense pivots where available, with an automatic JS fallback)
 - **Universal**: Works in Node.js, browsers, and Web Workers
 
 ## Installation
@@ -150,6 +151,31 @@ console.log(solver.Solve(model));
 // { feasible: true, result: 14400, table: 8, dresser: 3 }
 ```
 
+## Multi-Core Parallel Solving (`SolveAsync`)
+
+For hard MIPs in Node.js, `solver.SolveAsync()` splits the branch-and-bound tree across `worker_threads` with lock-free incumbent sharing and dynamic work-stealing, while keeping `solver.Solve()` 100% synchronous:
+
+```javascript
+const result = await solver.SolveAsync(model, {
+    workers: 4, // Default: min(4, max(1, cpus - 1))
+    timeout: 15000, // Optional timeout in ms
+    tolerance: 0.01, // Optional optimality gap tolerance
+});
+```
+
+Tiny MIPs, pure LPs, and browser environments resolve without spawning worker threads.
+
+## Engine Selection (`options.engine`)
+
+By default (`engine: "auto"`), small and medium problems run on the embedded WebAssembly SIMD dense tableau while large sparse LPs and MIPs automatically route to the sparse LU engine. You can override this explicitly:
+
+```javascript
+const result = solver.Solve({
+    ...model,
+    options: { engine: "sparse" }, // "auto" | "dense" | "sparse"
+});
+```
+
 ## Web Workers
 
 For large problems, run the solver in a Web Worker to avoid blocking the UI:
@@ -172,14 +198,53 @@ worker.postMessage(model);
 
 ## Performance
 
-Measured on an Apple M4 Max, Node.js 24, single thread. "v1.0.3" is the
-last release before 1.1.0; "1.2.0" is the current one (only mod010, p0282,
-p0548 and lseu differ from 1.1.0; the rest were measured on 1.1.0 and search
-identically). The reference is
-[HiGHS](https://highs.dev) compiled to WebAssembly (the npm `highs` package,
-version 1.16.0, single thread), the strongest solver that runs in the same
-place. How each step was reached, including what was tried and dropped, is in
-[LESSONS.md](./LESSONS.md).
+### v1.3.0 vs HiGHS-WASM (`highs` 1.16.1)
+
+Measured on an Intel Core i5-10400 (6 cores / 12 threads), Node.js 22.22, built `dist/index.cjs`. Every MIP counts as solved only when the returned vector is independently verified feasible and integral against the original unpresolved model and matches the exact optimum proved by [HiGHS](https://highs.dev) compiled to WebAssembly (`highs` 1.16.1).
+
+**MIPLIB 3 head-to-head (12 instances, 15 s cap, all 12/12 verified `OPT`):**
+
+| Instance           | HiGHS-WASM | 1.3.0 1-Thread (`Solve`) | 1.3.0 4-Worker | 1.3.0 6-Worker | Best vs HiGHS     |
+| ------------------ | ---------- | ------------------------ | -------------- | -------------- | ----------------- |
+| mas76              | > 15 s     | **8.50 s**               | 2.77 s         | **2.39 s**     | **> 6.3× faster** |
+| p0548              | 274 ms     | **184 ms**               | 80 ms          | **63 ms**      | **4.35× faster**  |
+| dcmulti            | 1,918 ms   | **475 ms**               | 618 ms         | 710 ms         | **4.04× faster**  |
+| mod010             | 1,124 ms   | **522 ms**               | 414 ms         | **381 ms**     | **2.95× faster**  |
+| blend2             | 2,048 ms   | **1,654 ms**             | 728 ms         | **727 ms**     | **2.82× faster**  |
+| bell5              | 613 ms     | 4,223 ms                 | 490 ms         | **290 ms**     | **2.11× faster**  |
+| vpm2               | 2,022 ms   | **1,864 ms**             | 1,114 ms       | **1,085 ms**   | **1.86× faster**  |
+| fiber              | 1,259 ms   | **782 ms**               | 800 ms         | 927 ms         | **1.61× faster**  |
+| gesa2              | 695 ms     | **524 ms**               | 558 ms         | 747 ms         | **1.33× faster**  |
+| p0282              | 296 ms     | 301 ms                   | 368 ms         | **286 ms**     | **1.03× faster**  |
+| qnet1              | 887 ms     | 1,201 ms                 | **1,130 ms**   | 1,314 ms       | 1.27×             |
+| enigma             | 100 ms     | **345 ms**               | 523 ms         | 457 ms         | 3.45×             |
+| **Total (all 12)** | 26.24 s\*  | **20.58 s**              | —              | **8.48 s**     | **3.09× faster**  |
+
+\* HiGHS-WASM times out on `mas76` at 15 s. Excluding `mas76`, total wall time across the remaining 11 instances is **6.09 s** vs HiGHS-WASM's **11.24 s** (**1.85× faster**). Single-threaded `Solve()` alone beats HiGHS-WASM on **8 of 12** instances, and `1.3.0` overall beats HiGHS-WASM on **10 of 12**.
+
+**Large sparse LPs (single thread, `engine: "auto"` vs dense tableau & HiGHS-WASM):**
+
+| Problem              | Size (`m × n`) | Dense Tableau | 1.3.0 Sparse | HiGHS-WASM | Speedup vs Dense |
+| -------------------- | -------------- | ------------- | ------------ | ---------- | ---------------- |
+| capri (Netlib)       | 418 × 353      | 73.6 ms       | **6.6 ms**   | 9.9 ms     | **11.2×**        |
+| share1b (Netlib)     | 117 × 225      | 9.9 ms        | **3.2 ms**   | 6.2 ms     | **3.1×**         |
+| vpm2 LP              | 654 × 378      | 6.3 ms        | **2.6 ms**   | 5.9 ms     | **2.5×**         |
+| qnet1 LP             | 1920 × 1541    | 1,803 ms      | **27.2 ms**  | 25.6 ms    | **66.3×**        |
+| mod010 LP            | 2801 × 2655    | 777 ms        | **60.7 ms**  | 54.4 ms    | **12.8×**        |
+| Synthetic 1k×2k (UB) | 3000 × 2000    | 4,859 ms      | **164 ms**   | 104 ms     | **29.6×**        |
+| Synthetic 2k×4k (UB) | 6000 × 4000    | > 60,000 ms   | **879 ms**   | 417 ms     | **> 68×**        |
+
+**Bundled problems (`test/test-sanity`, Intel Core i5-10400, Node.js 22.22, warm median):**
+
+- `Vendor Selection` (1640 vars, 1641 constraints, 40 ints): **909 ms (v1.2.0) → 38 ms (v1.3.0)** (**~24× faster**)
+- `Monster II MIP`: **12.0 ms** (min 9.3 ms)
+- `Large Farm MIP*`: **6.5 ms** (min 5.7 ms)
+- `Monster LP`: **2.8 ms** (min 1.2 ms)
+- `Knapsack 1`: **2.2 ms** | `Stock Cutting`: **1.75 ms**
+
+### Earlier History (v1.0.3 → v1.2.0)
+
+Measured on an Apple M4 Max, Node.js 24, single thread (reference: HiGHS-WASM 1.16.0). How those steps were reached, including what was tried and dropped, is in [LESSONS.md](./LESSONS.md).
 
 **Bundled problems** (`test/test-sanity`, median of repeated warm runs):
 
@@ -265,7 +330,9 @@ Key options include:
 
 - `timeout`: Maximum solve time in milliseconds
 - `tolerance`: Accept solutions within X% of optimal (for faster MIP solving)
+- `options.engine`: Backend selection (`"auto"`, `"dense"`, or `"sparse"`)
 - `options.presolve`: Enable/disable problem preprocessing
+- `SolveAsync(model, { workers })`: Multi-core parallel branch-and-bound in Node.js
 
 ## Development
 

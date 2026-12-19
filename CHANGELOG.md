@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0] - 2026-12-19
+
+### Added
+
+- **Sparse Revised Dual Simplex & Sparse Branch-and-Cut MIP Engine** (`src/sparse/`) — Pure-TypeScript, zero-dependency sparse solver for large sparse LPs and MIPs: bounded standard form `[A, -I][x; s] = 0`, power-of-2 Ruiz equilibration, Markowitz sparse LU with singleton peeling and threshold partial pivoting, Gilbert–Peierls hyper-sparse `ftran`/`btran`, Dual Steepest-Edge (DSE), Harris two-pass Bound-Flipping Ratio Test (BFRT), incremental warm-started `SparseSimplexSession` with ~15 KB basis snapshots, iterative FBBT + VUB/VLB presolve, sparse GMI / VUB-substituted c-MIR / lifted 0-1 cover cuts, fractional diving + RINS, and reliability pseudocost branching. Configurable via `options.engine?: "auto" | "dense" | "sparse"` (default `"auto"` keeps small/medium problems on the WASM-SIMD dense tableau and routes large sparse problems automatically, with safe dense fallback). ([#208](https://github.com/JWally/jsLPSolver/pull/208), [#209](https://github.com/JWally/jsLPSolver/pull/209))
+- **Multi-Core Parallel Branch-and-Bound (`solver.SolveAsync`)** (`src/parallel/`, `src/sparse/sparse-parallel.ts`) — Asynchronous multi-core MIP solver using Node.js `worker_threads` with lock-free `SharedArrayBuffer` global incumbent pruning, one-time post-root-cut snapshot transfer, reusable warm worker pool, and dynamic work-stealing. Exports `ParallelSolveOptions` (`workers`, `precision`, `full`, `validate`, `timeout`, `tolerance`) and ships zero-builtin browser fallback shims (`dist/index.browser.mjs`, `dist/solver.global.js`). `solver.Solve()` remains 100% synchronous and backwards-compatible. ([#208](https://github.com/JWally/jsLPSolver/pull/208), [#209](https://github.com/JWally/jsLPSolver/pull/209))
+- **Deterministic Dense Primal Heuristics & Binary Probing** (`src/tableau/heuristics.ts`, `src/tableau/root-presolve.ts`) — Objective Feasibility Pump, bounded dual-simplex Fractional Diving with backtracking, RINS, and zero-allocation CSR binary probing. ([#209](https://github.com/JWally/jsLPSolver/pull/209))
+- **Interleaved A/B benchmark script** (`npm run perf:ab`) for reliable regression checking against any git ref. ([#206](https://github.com/JWally/jsLPSolver/pull/206))
+
+### Performance
+
+- **WASM SIMD v2 pivot kernels & dense hot-path tuning** — 64-byte block-sparse `updateBlocks`, indexed-sparse `updateSparse`, L1-resident `rhsMirror`, strong-branching incumbent capture and bound pruning, recycled node snapshots, CSR sparse root presolve, and single-pass continuous integrality analysis. ([#206](https://github.com/JWally/jsLPSolver/pull/206))
+- **Lifted mixed-binary & general-integer cover cuts + aged sparse cut pool** — Gu–Nemhauser–Savelsbergh mixed-binary covers, Atamtürk (2005) general-integer superadditive lifted covers with VUB substitution, size-gated aged `SparseCutPool`, and `addLinearCut` x-space dynamism / conservative bounded cancellation-noise handling. ([#208](https://github.com/JWally/jsLPSolver/pull/208))
+- **Major end-to-end speedups vs 1.2.0 (measured on Intel Core i5-10400, Node.js 22.22)**:
+    - `Vendor Selection`: 909 ms → **38 ms (~24× faster)**
+    - Large sparse LPs: `qnet1` LP 1,803 ms → **27.2 ms (66× faster)**; `mod010` LP 777 ms → **60.7 ms (13× faster)**; 2,000×4,000 synthetic LP >60 s → **879 ms (>68× faster)**
+    - Large sparse MIPLIB 3 MIPs (`qnet1`, `gesa2`, `fiber`, `vpm2`, `blend2`): all previously >10–15 s timeouts now solve to verified `OPT` in **0.52–1.65 s** single-threaded (**0.52–1.13 s** with `SolveAsync`)
+    - Across a 12-instance MIPLIB 3 benchmark suite vs HiGHS-WASM (`highs` 1.16.1), `1.3.0` solves **12/12 to verified `OPT`**, beats HiGHS-WASM on **8/12 single-threaded** and **10/12 overall** (3.1× faster total wall time).
+
+### Fixed
+
+- **LF line endings in `lp_solve` output parsing** (`src/external/lpsolve/main.js`). ([#206](https://github.com/JWally/jsLPSolver/pull/206))
+
 ## [1.2.0] - 2026-11-27
 
 ### Performance

@@ -10,6 +10,7 @@ This document describes the JSON model format and solver options for jsLPSolver.
 - [Constraints](#constraints)
 - [Integer and Binary Variables](#integer-and-binary-variables)
 - [Solver Options](#solver-options)
+- [Parallel Solving (`SolveAsync`)](#parallel-solving-solveasync)
 - [Multi-Objective Optimization](#multi-objective-optimization)
 - [External Solver Integration](#external-solver-integration)
 - [Solution Format](#solution-format)
@@ -176,6 +177,7 @@ Options can be specified at the model level or in an `options` object:
 | -------------------- | -------------- | ------------------------------------------------------------------------------------------------------ |
 | `timeout`            | none           | Maximum solve time in milliseconds (MIP only)                                                          |
 | `tolerance`          | 0              | Accept solutions within X% of optimal (e.g., 0.05 = 5%)                                                |
+| `engine`             | `"auto"`       | Solver backend: `"auto"` (dense for small/medium, sparse LU for large sparse), `"dense"`, `"sparse"`   |
 | `exitOnCycles`       | false          | Stop if cycling is detected in simplex                                                                 |
 | `presolve`           | auto           | Apply preprocessing; set `true` to force or `false` to disable                                         |
 | `useMIRCuts`         | true           | Apply Mixed-Integer Rounding cuts to tighten LP relaxation                                             |
@@ -205,6 +207,35 @@ options: {
     tolerance: 0.05; // Accept solutions within 5% of optimal
 }
 ```
+
+## Parallel Solving (`SolveAsync`)
+
+Use `solver.SolveAsync(model, options?)` to solve mixed-integer programs across multiple CPU cores using Node.js `worker_threads`, lock-free `SharedArrayBuffer` incumbent pruning, and dynamic work-stealing.
+
+```javascript
+const result = await solver.SolveAsync(model, {
+    workers: 4, // Default: min(4, max(1, cpus - 1))
+    timeout: 15000, // Optional timeout in ms
+    tolerance: 0.01, // Optional optimality gap tolerance
+});
+```
+
+### `ParallelSolveOptions`
+
+| Option      | Type    | Default                    | Description                                                    |
+| ----------- | ------- | -------------------------- | -------------------------------------------------------------- |
+| `workers`   | number  | `min(4, max(1, cpus - 1))` | Number of worker threads (`1` runs synchronously without pool) |
+| `precision` | number  | `1e-9`                     | Integrality tolerance                                          |
+| `full`      | boolean | `false`                    | Return full `Solution` / `MilpSolution` object                 |
+| `validate`  | boolean | `false`                    | Run model validation checks before solving                     |
+| `timeout`   | number  | model default              | Maximum solve time in milliseconds                             |
+| `tolerance` | number  | model default              | Accept solutions within this relative optimality gap           |
+
+**Notes:**
+
+- `solver.Solve()` remains 100% synchronous and unchanged.
+- For pure LPs, multi-objective models, external solvers, `workers: 1`, or tiny MIPs solved in the root phase, `SolveAsync` resolves directly with zero worker-thread spawn overhead.
+- In browser bundles (`dist/index.browser.mjs`, `dist/solver.global.js`), `SolveAsync` falls back transparently to synchronous solving with zero Node.js built-in imports.
 
 ## Multi-Objective Optimization
 
@@ -313,14 +344,23 @@ If the objective can be improved infinitely:
 Full TypeScript definitions are included. Import types as needed:
 
 ```typescript
-import solver, { Model, SolveResult, SolveOptions } from "javascript-lp-solver";
+import solver, {
+    Model,
+    ParallelSolveOptions,
+    SolveOptions,
+    SolveResult,
+} from "javascript-lp-solver";
 
 const model: Model = {
     optimize: "profit",
     opType: "max",
     constraints: { budget: { max: 1000 } },
     variables: { x: { budget: 100, profit: 50 } },
+    options: { engine: "auto" },
 };
 
 const result: SolveResult = solver.Solve(model);
+
+const parallelOptions: ParallelSolveOptions = { workers: 4, timeout: 10000 };
+const asyncResult = (await solver.SolveAsync(model, parallelOptions)) as SolveResult;
 ```
