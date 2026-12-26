@@ -324,6 +324,63 @@ describe("Sparse Branch-and-Cut MIP — Correctness & Edge Cases", () => {
         expect(r2.feasible).toBe(false);
     });
 
+    it("keeps a row that presolve turns into the only upper bound of a variable", async () => {
+        // Presolve fixes every leave_i at 0, so hours_i becomes regular_i <= 40.
+        const model: ModelDefinition = {
+            optimize: "cost",
+            opType: "min",
+            constraints: {},
+            variables: {},
+            ints: {},
+        };
+        for (let i = 0; i < 200; i++) {
+            model.constraints[`hours_${i}`] = { max: 40 };
+            model.constraints[`demand_${i}`] = { min: 50 };
+            model.variables[`regular_${i}`] = { cost: 1, [`hours_${i}`]: 1, [`demand_${i}`]: 1 };
+            model.variables[`overtime_${i}`] = { cost: 3, [`demand_${i}`]: 1 };
+            model.variables[`leave_${i}`] = { cost: 0, [`hours_${i}`]: 1 };
+            model.ints![`regular_${i}`] = 1;
+            model.ints![`overtime_${i}`] = 1;
+        }
+        expect(shouldUseSparseMipAuto(model)).toBe(true);
+
+        const sync = solver.Solve(model) as SolveResult;
+        assertMipSolutionValid(model, sync);
+        expect(sync.result).toBeCloseTo(200 * (40 + 3 * 10), 5);
+
+        const parallel = (await solver.SolveAsync(model, { workers: 2 })) as SolveResult;
+        assertMipSolutionValid(model, parallel);
+        expect(parallel.result).toBeCloseTo(200 * (40 + 3 * 10), 5);
+    });
+
+    it("keeps a row that presolve turns into the only lower bound of a variable", () => {
+        // Presolve fixes y at 0, so low becomes x >= 1.
+        const model: ModelDefinition = {
+            optimize: "cost",
+            opType: "min",
+            constraints: { low: { min: 1 }, link: { max: 0 } },
+            variables: { x: { low: 1, link: 1 }, y: { low: -1 }, n: { link: -1 } },
+            ints: { n: 1 },
+            unrestricted: { x: 1 },
+        };
+        const res = solver.Solve({ ...model, options: { engine: "sparse" } }) as SolveResult;
+        assertMipSolutionValid(model, res);
+        expect(res.result).toBeCloseTo(0, 5);
+    });
+
+    it("stays feasible when a cut is added while a zero-cost range row sits at its upper bound", () => {
+        const model: ModelDefinition = {
+            optimize: "cost",
+            opType: "max",
+            constraints: { range: { min: -3, max: -1 }, a_max: { max: 1 }, b_max: { max: 1 } },
+            variables: { a: { range: -2, a_max: 1 }, b: { range: -3, b_max: 1 } },
+            ints: { a: 1, b: 1 },
+        };
+        const res = solver.Solve({ ...model, options: { engine: "sparse" } }) as SolveResult;
+        assertMipSolutionValid(model, res);
+        expect(res.result).toBeCloseTo(0, 5);
+    });
+
     it("matches dense solver on synthetic sparse capacitated facility location MIPs", () => {
         const model = generateFacilityMip(8, 16, 99);
         const rDense = solver.Solve({ ...model, options: { engine: "dense" } }) as SolveResult;
