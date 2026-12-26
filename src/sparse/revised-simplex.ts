@@ -338,7 +338,12 @@ class DualSimplexState {
             if (lb === ub) {
                 this.varStatus[j] = FIXED;
             } else if (lb > -Infinity && ub < Infinity) {
-                this.varStatus[j] = dj >= 0 ? AT_LOWER : AT_UPPER;
+                // Near-zero dj fits both bounds: keep the status, so an optimal
+                // basis stays primal feasible.
+                if (dj < -DUAL_TOL * 10) this.varStatus[j] = AT_UPPER;
+                else if (dj > DUAL_TOL * 10 || this.varStatus[j] !== AT_UPPER) {
+                    this.varStatus[j] = AT_LOWER;
+                }
             } else if (lb > -Infinity) {
                 this.varStatus[j] = AT_LOWER;
                 if (dj < -DUAL_TOL * 10) feasible = false;

@@ -130,11 +130,11 @@ function tightenVarBound(
     }
 
     let changed = false;
-    if (lb > varLb[j] + 1e-9 * Math.max(1, Math.abs(varLb[j]))) {
+    if (lb > varLb[j] + 1e-9 * Math.max(1, Math.abs(lb))) {
         varLb[j] = lb;
         changed = true;
     }
-    if (ub < varUb[j] - 1e-9 * Math.max(1, Math.abs(varUb[j]))) {
+    if (ub < varUb[j] - 1e-9 * Math.max(1, Math.abs(ub))) {
         varUb[j] = ub;
         changed = true;
     }
